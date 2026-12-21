@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environments (incl. the build venv created by build.bat)
+.venv*/
+venv/
+env/
+
+# Build output (PyInstaller, Inno Setup, generated icon / version resource)
+build/
+dist/
+installer/
+assets/
+*.spec
+
+# Project snapshots made with bundle.py, and its restore backups
+*.bundle.txt
+.bundle_backup/
+
+# Runtime / local files
+*.log
+config.json
+config.json.*
+
+# Extra / meme sounds (keep third-party audio out of the public repository;
+# sounds/README.md stays tracked)
+sounds/*.wav
+sounds/local/
+
+# Editors and OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
