@@ -12,7 +12,8 @@ from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from .audio import ChimePlayer, sound_choices
 from .config import (
-    BUILTIN_SOUND_IDS, EDGE_STYLES, HUD_CORNERS, Config, active_effect_tokens, hud_layers, parse_csv,
+    EDGE_STYLES, EFFECTS, Config, base_color, base_corner, color_choices, corner_choices,
+    effect_choices, effect_mode, hud_layers, sound_list,
 )
 from .overlays import OverlayManager, PostponeToast, WarningOverlay
 from .paths import CACHE_DIR
@@ -68,8 +69,8 @@ def _period_index(period: str, today: Optional[_dt.date] = None) -> int:
 
 class EffectController(QObject):
     warning = pyqtSignal(str)  # user-facing, non-fatal problems
-    end_requested = pyqtSignal()       # "End break" clicked on the on-screen HUD
-    postpone_requested = pyqtSignal()  # "+N min" clicked on the on-screen HUD
+    end_requested = pyqtSignal()       # "Skip" clicked on the on-screen break panel
+    postpone_requested = pyqtSignal()  # "+N min" clicked on the on-screen break panel
     released = pyqtSignal()       # big overlay windows destroyed: memory can be trimmed
 
     def __init__(self, config_provider: Callable[[], Config], parent: QObject | None = None) -> None:
@@ -79,17 +80,14 @@ class EffectController(QObject):
         # runs, every overlay reads this draft instead of the saved config.
         self._preview_cfg: Optional[Config] = None
         self._config = self._current_config
-        self._active_mode: Optional[str] = None
+        # What the current break shows (None = not chosen / outside a break).
+        self._active_effect: Optional[str] = None
         self._active_color: Optional[str] = None
-        self._active_style: Optional[str] = None
         self._active_corner: Optional[str] = None
         self._active_start_sound: Optional[str] = None
         self._active_end_sound: Optional[str] = None
-        self._last_effect: Optional[str] = None
-        self._last_color: Optional[str] = None
-        self._last_corner: Optional[str] = None
-        self._last_start_sound: Optional[str] = None
-        self._last_end_sound: Optional[str] = None
+        # Previous real picks (rotation never repeats the last one back-to-back).
+        self._last: dict[str, Optional[str]] = {}
         self._session_picks: dict[str, str] = {}
         self._since_break_s = 0.0
         self._skipped_streak = 0
@@ -115,13 +113,16 @@ class EffectController(QObject):
         self._active = False
         self._test = False
         self._test_silent = False
-        self._signature: tuple | None = None
+        self._layout_sig: tuple | None = None
+        self._rotation_sig: tuple | None = None
         self._start = 0.0
-        self._ended_at: Optional[float] = None   # freezes bar/countdown while fading out
+        self._ended_at: Optional[float] = None   # freezes bar/panel while fading out
         self._duration = 1.0
         self._test_timer = QTimer(self)
         self._test_timer.setSingleShot(True)
-        self._test_timer.timeout.connect(lambda: self.end_break(play_sound=not self._test_silent))
+        # A test / preview that runs to its end shows the finale, like a real break.
+        self._test_timer.timeout.connect(
+            lambda: self.end_break(play_sound=not self._test_silent, finale=True))
         self._overlays.released.connect(self._on_overlays_released)
         self._warning_preview_timer = QTimer(self)
         self._warning_preview_timer.setSingleShot(True)
@@ -152,14 +153,13 @@ class EffectController(QObject):
     def set_warning(self, on: bool) -> None:
         """Pre-break corners. Pre-picks the upcoming break rotation so the warning
         brackets share the exact accent color of the break that follows."""
-        if on and not self._active and self._live_config().visual_mode != "audio_only":
+        if on and not self._active and self._live_config().visuals_enabled:
             if self._warning_preview_timer.isActive():
                 self._warning_preview_timer.stop()
                 self._set_preview_config(None)
             if self._pending_rotation is None:
                 self._pending_rotation = self._compute_rotation(self._config())
-            color = self._pending_rotation.get("color") or self._config().overlay_color
-            self._warning.set_color(color)
+            self._warning.set_color(self._pending_rotation["color"])
             self._warning.show()
         elif not self._warning_preview_timer.isActive():
             self._pending_rotation = None
@@ -174,10 +174,7 @@ class EffectController(QObject):
             return   # a real warning is on screen right now
         self._set_preview_config(cfg)
         cfg = self._config()
-        if cfg.visual_mode == "audio_only":
-            return
-        colors = parse_csv(cfg.rotate_colors_pool) or [cfg.overlay_color]
-        color = (self._pending_rotation or {}).get("color") or colors[0]
+        color = base_color(cfg)
         self._warning.set_color(color)
         self._warning.show()
         self._warning_preview_timer.start(int(max(1.0, duration_s) * 1000))
@@ -190,12 +187,12 @@ class EffectController(QObject):
         self._warning.retract_with_overshoot()
 
     def show_postpone_toast(self, minutes: int, corner: Optional[str] = None) -> None:
-        """Brief '+N min' confirmation pill (clicked HUD corner, else bottom-right)."""
+        """Brief '+N min' confirmation pill (clicked panel corner, else bottom-right)."""
         color = self._warning.color() if self._warning.visible else self._effective_color()
         self._toast.show_minutes(minutes, color, corner or "bottom_right")
 
     def current_corner(self) -> str:
-        """Corner currently holding the break HUD."""
+        """Corner currently holding the break panel."""
         return self._effective_corner()
 
     def _end_warning_preview(self) -> None:
@@ -213,9 +210,9 @@ class EffectController(QObject):
 
     def start_micro(self) -> None:
         """Short break: quiet corners in their own color (steady or slow pulse).
-        Shown in every visual mode except Audio Only; no sound, no countdown."""
+        Shown whenever visual effects are on; no sound, no panel."""
         cfg = self._config()
-        if self._active or cfg.visual_mode == "audio_only":
+        if self._active or not cfg.visuals_enabled:
             return
         self._micro.set_color(cfg.micro_color)
         self._micro.show(blink=cfg.micro_style == "blink")
@@ -224,6 +221,8 @@ class EffectController(QObject):
         self._micro.hide()
 
     def start_break(self, duration_s: float, *, test: bool = False) -> None:
+        """Real break, or a test from the tray (test=True: a random effect from the
+        current choices, without touching the rotation history)."""
         self._micro.hide_immediately()
         self._warning_preview_timer.stop()
         self._set_preview_config(None)   # breaks and tray tests use the saved settings
@@ -247,10 +246,12 @@ class EffectController(QObject):
             self._stop_visuals()
         self._active = True
         if test:
-            log.info("Test break started (%.0fs, mode=%s)", duration_s, mode)
+            log.info("Test break started (%.0fs, effect=%s)", duration_s, self._active_effect)
         self._start_visuals()
 
-    def end_break(self, *, play_sound: bool = True) -> None:
+    def end_break(self, *, play_sound: bool = True, finale: Optional[bool] = None) -> None:
+        """finale: show the short "well done" ending (default: when the break ran to
+        its end, i.e. together with the end sound)."""
         self._test_timer.stop()
         if not self._active:
             return
@@ -259,7 +260,7 @@ class EffectController(QObject):
         self._active = False
         self._test = False
         self._test_silent = False
-        self._stop_visuals()
+        self._stop_visuals(finale=play_sound if finale is None else finale)
         if was_test:
             log.info("Test break ended")
         if play_sound:
@@ -270,16 +271,17 @@ class EffectController(QObject):
 
     def preview_effect(
         self,
-        mode: str,
-        style: Optional[str] = None,
+        effect: str,
         color: Optional[str] = None,
         duration_s: float = 5.0,
         *,
         cfg: Optional[Config] = None,
     ) -> None:
-        """Show a short visual-only preview of a specific effect/style/color.
+        """Show a short visual-only preview of one effect (and its finale).
         `cfg` = unsaved values from the Settings dialog (None = saved settings)."""
         if self._active and not self._test:
+            return
+        if effect not in EFFECTS:
             return
         self._set_preview_config(cfg)
         self._micro.hide_immediately()
@@ -288,46 +290,44 @@ class EffectController(QObject):
         self._warning.hide_immediately()
         if self._active:
             self._stop_visuals()
-        self._active_mode = mode
-        self._active_style = style if style in EDGE_STYLES else None
-        self._active_color = color or None
-        self._active_corner = None
+        cfg = self._config()
+        self._active_effect = effect
+        self._active_color = color or base_color(cfg)
+        self._active_corner = base_corner(cfg)
         self._active_start_sound = self._active_end_sound = None
         self._test = True
-        self._test_silent = True   # visual preview from Settings must never play end chime
+        self._test_silent = True   # visual preview from Settings must never play a chime
         self._active = True
         self._start = time.monotonic()
         self._ended_at = None
         self._duration = max(1.0, duration_s)
         self._test_timer.start(int(self._duration * 1000))
-        log.info("Effect preview: mode=%s style=%s color=%s (%.0fs)",
-                 mode, self._active_style or "cfg", self._effective_color(), self._duration)
-        self._start_visuals()
+        log.info("Effect preview: %s color=%s (%.0fs)", effect, self._active_color, self._duration)
+        self._start_visuals(force_mode=effect_mode(effect))
 
     def on_config_changed(self) -> None:
         self._set_preview_config(None)   # saved settings win over a running preview
         cfg = self._config()
-        if self._signature is not None and self._signature_for(cfg) != self._signature:
-            self._session_picks.clear()   # before visuals restart and store a new signature
-        if cfg.visual_mode == "audio_only":
-            self._active_mode = self._active_style = None
-        if self._active and self._signature_for(cfg) != self._signature:
-            self._active_mode = self._active_style = self._active_color = self._active_corner = None
+        rotation_sig = self._rotation_signature(cfg)
+        if rotation_sig != self._rotation_sig:
+            self._session_picks.clear()
+            self._rotation_sig = rotation_sig
+        # A running break keeps the effect, color and corner it started with; only
+        # a change of the on-screen layout rebuilds its windows.
+        if self._active and self._layout_signature(cfg) != self._layout_sig:
             self._stop_visuals()
             self._start_visuals()
         self._overlays.refresh()
-        if cfg.visual_mode == "audio_only" or cfg.warning_seconds <= 0:
+        if not cfg.visuals_enabled or cfg.warning_seconds <= 0:
             self._warning_preview_timer.stop()
             self._pending_rotation = None
             self._warning.hide()
         else:
             if self._pending_rotation is not None:
                 self._pending_rotation = self._compute_rotation(cfg)
-                self._warning.set_color(self._pending_rotation.get("color") or cfg.overlay_color)
+                self._warning.set_color(self._pending_rotation["color"])
             self._warning.refresh()
-        if cfg.visual_mode == "audio_only":
-            self._micro.hide()
-        elif not cfg.micro_enabled:
+        if not cfg.visuals_enabled or not cfg.micro_enabled:
             self._micro.hide()
         else:
             self._micro.refresh()
@@ -353,42 +353,52 @@ class EffectController(QObject):
 
     # ---------------------------------------------------------------- private
     @staticmethod
-    def _signature_for(cfg: Config) -> tuple:
-        return (cfg.visual_mode, cfg.show_top_bar, cfg.show_countdown, cfg.hud_in_audio_only,
-                cfg.hud_screen, cfg.effect_screens, cfg.hud_corner, cfg.hud_corners_pool,
-                cfg.rotate_effects_pool, cfg.rotate_edge_styles_pool, cfg.rotate_colors_pool,
-                cfg.rotate_sounds_pool, cfg.rotate_sounds_end_pool, cfg.rotation_period,
-                cfg.hotkey_skip_enabled)
+    def _layout_signature(cfg: Config) -> tuple:
+        """Settings that change which overlay windows a running break needs."""
+        return (cfg.visuals_enabled, cfg.show_top_bar, cfg.show_countdown, cfg.hud_in_audio_only,
+                cfg.hud_screen, cfg.effect_screens, cfg.hotkey_skip_enabled)
+
+    @staticmethod
+    def _rotation_signature(cfg: Config) -> tuple:
+        return (cfg.visuals_enabled, cfg.effect_rotate, cfg.effect_fixed, cfg.effect_pool,
+                cfg.color_rotate, cfg.color_fixed, cfg.color_pool,
+                cfg.corner_rotate, cfg.corner_fixed, cfg.corner_pool,
+                cfg.sound_rotate, cfg.sound_start_fixed, cfg.sound_end_fixed,
+                cfg.sound_start_pool, cfg.sound_end_pool, cfg.rotation_period)
 
     def _effective_mode(self) -> str:
-        return self._active_mode or self._config().visual_mode
+        if self._active_effect is None:
+            return "audio_only"
+        return effect_mode(self._active_effect)
 
     def _effective_color(self) -> str:
-        return self._active_color or self._config().overlay_color
+        return self._active_color or base_color(self._config())
 
     def _effective_style(self) -> Optional[str]:
-        return self._active_style
+        """Edge Glow animation, or Warm Dim's own style; None = not chosen."""
+        if self._active_effect in EDGE_STYLES:
+            return self._active_effect
+        if self._active_effect == "warm_dim":
+            return self._config().dim_style
+        return None
 
     def _effective_corner(self) -> str:
-        return self._active_corner or self._config().hud_corner
+        return self._active_corner or base_corner(self._config())
 
     def _sound_pool(self, cfg: Config, kind: str) -> list[str]:
-        available = [sid for sid, _label in sound_choices()]
+        """Usable sounds of the current choice ("custom" only with a file)."""
+        available = {sid for sid, _label in sound_choices()}
         custom_path = cfg.custom_sound_path if kind == "start" else cfg.custom_sound_end_path
-        allowed = [sid for sid in available if sid != "custom" or bool(custom_path)]
-        raw_pool = cfg.rotate_sounds_pool if kind == "start" else cfg.rotate_sounds_end_pool
-        configured = parse_csv(raw_pool)
-        if configured:
-            pool = [sid for sid in configured if sid in allowed]
-        else:
-            pool = [sid for sid in BUILTIN_SOUND_IDS if sid in allowed]
-        return pool or [cfg.sound_id if kind == "start" else cfg.sound_end_id]
+        pool = [sid for sid in sound_list(cfg, kind)
+                if sid in available and (sid != "custom" or custom_path)]
+        return pool or ["singing_bowl"]
 
-    def _pick_for_period(
-        self, period: str, slot: str, pool: list[str] | tuple[str, ...], last: Optional[str]
-    ) -> str:
+    def _pick_for_period(self, period: str, slot: str, pool: list[str], *, test: bool = False) -> str:
         if len(pool) <= 1:
             return pool[0]
+        if test:
+            return random.choice(pool)
+        last = self._last.get(slot)
         if period == "session":
             cached = self._session_picks.get(slot)
             if cached in pool:
@@ -400,64 +410,41 @@ class EffectController(QObject):
             return _pick_seeded(pool, f"{period}:{slot}", _period_index(period))
         return _pick_other(pool, last)
 
-    def _compute_rotation(self, cfg: Config) -> dict:
-        """Choose the break's mode, style, color, corner and sounds without
-        advancing `_last_*` (so a warning preview can roll once and be reused)."""
-        pick: dict = {
-            "mode": None, "style": None, "color": cfg.overlay_color,
-            "corner": cfg.hud_corner, "start_sound": None, "end_sound": None,
-        }
+    def _compute_rotation(self, cfg: Config, *, test: bool = False) -> dict:
+        """Choose the break's effect, color, corner and sounds without updating the
+        history (so a warning can roll once and the break reuses that roll)."""
         period = cfg.rotation_period
-        if cfg.visual_mode != "audio_only":
-            tokens = active_effect_tokens(cfg)
-            if tokens:
-                token = self._pick_for_period(period, "effect", tokens, self._last_effect)
-                if token.startswith("edge_glow:"):
-                    pick["mode"] = "edge_glow"
-                    pick["style"] = token.split(":", 1)[1]
-                else:
-                    pick["mode"] = token
-                    if token == "warm_dim":
-                        pick["style"] = cfg.dim_style
-                pick["effect_token"] = token
-            colors = parse_csv(cfg.rotate_colors_pool) or [cfg.overlay_color]
-            pick["color"] = self._pick_for_period(period, "color", colors, self._last_color)
-        corners = [c for c in parse_csv(cfg.hud_corners_pool) if c in HUD_CORNERS] or [cfg.hud_corner]
-        pick["corner"] = self._pick_for_period(period, "corner", corners, self._last_corner)
+        effects = effect_choices(cfg)
+        pick: dict = {
+            "effect": self._pick_for_period(period, "effect", effects, test=test) if effects else None,
+            "color": self._pick_for_period(period, "color", color_choices(cfg), test=test),
+            "corner": self._pick_for_period(period, "corner", corner_choices(cfg), test=test),
+            "start_sound": None,
+            "end_sound": None,
+        }
         if cfg.sound_enabled:
-            pick["start_sound"] = self._pick_for_period(
-                period, "sound_start", self._sound_pool(cfg, "start"), self._last_start_sound
-            )
-            pick["end_sound"] = self._pick_for_period(
-                period, "sound_end", self._sound_pool(cfg, "end"), self._last_end_sound
-            )
+            pick["start_sound"] = self._pick_for_period(period, "sound_start", self._sound_pool(cfg, "start"),
+                                                        test=test)
+            pick["end_sound"] = self._pick_for_period(period, "sound_end", self._sound_pool(cfg, "end"),
+                                                      test=test)
         return pick
 
     def _prepare_break_rotation(self, *, test: bool) -> None:
         cfg = self._config()
         pending = self._pending_rotation
         self._pending_rotation = None
-        self._active_mode = self._active_color = self._active_style = None
-        self._active_corner = None
-        self._active_start_sound = self._active_end_sound = None
         if test:
-            return
-        pick = pending if pending is not None else self._compute_rotation(cfg)
-        if pick["mode"] is not None:
-            self._active_mode = pick["mode"]
-            self._last_effect = pick.get("effect_token")
-            if pick["mode"] == "edge_glow" and pick["style"] is not None:
-                self._active_style = pick["style"]
-            elif pick["mode"] == "warm_dim":
-                self._active_style = pick["style"]
-        if cfg.visual_mode != "audio_only":
-            self._active_color = self._last_color = pick["color"]
-        self._active_corner = self._last_corner = pick["corner"]
-        if cfg.sound_enabled:
-            if pick["start_sound"] is not None:
-                self._active_start_sound = self._last_start_sound = pick["start_sound"]
-            if pick["end_sound"] is not None:
-                self._active_end_sound = self._last_end_sound = pick["end_sound"]
+            pick = self._compute_rotation(cfg, test=True)
+        else:
+            pick = pending if pending is not None else self._compute_rotation(cfg)
+            self._last.update({"effect": pick["effect"], "color": pick["color"], "corner": pick["corner"],
+                               "sound_start": pick["start_sound"], "sound_end": pick["end_sound"]})
+        self._active_effect = pick["effect"]
+        self._active_color = pick["color"]
+        self._active_corner = pick["corner"]
+        self._active_start_sound = pick["start_sound"]
+        self._active_end_sound = pick["end_sound"]
+        self._rotation_sig = self._rotation_signature(cfg)
 
     def _clock(self) -> float:
         return self._ended_at if self._ended_at is not None else time.monotonic()
@@ -468,32 +455,28 @@ class EffectController(QObject):
     def _remaining(self) -> float:
         return max(0.0, self._duration - (self._clock() - self._start))
 
-    def _start_visuals(self) -> None:
+    def _start_visuals(self, force_mode: Optional[str] = None) -> None:
         cfg = self._config()
-        mode = self._effective_mode()
-        self._signature = self._signature_for(cfg)
+        mode = force_mode or (self._effective_mode() if cfg.visuals_enabled else "audio_only")
+        self._layout_sig = self._layout_signature(cfg)
         ambient, top_bar, countdown = hud_layers(mode, cfg)
         corner = self._effective_corner()
-        bar_edge = "top" if corner.startswith("top") else "bottom"
         log.info(
-            "Visuals: mode=%s color=%s style=%s corner=%s bar_edge=%s period=%s ambient=%s "
-            "bar=%s countdown=%s hud_screen=%s effect_screens=%s exclude=%s",
-            mode, self._effective_color(), self._active_style or "cfg", corner, bar_edge,
-            cfg.rotation_period, ambient, top_bar, countdown, cfg.hud_screen,
-            cfg.effect_screens, cfg.exclude_from_capture,
+            "Visuals: effect=%s mode=%s color=%s corner=%s period=%s ambient=%s "
+            "bar=%s panel=%s hud_screen=%s effect_screens=%s exclude=%s",
+            self._active_effect, mode, self._effective_color(), corner, cfg.rotation_period,
+            ambient, top_bar, countdown, cfg.hud_screen, cfg.effect_screens, cfg.exclude_from_capture,
         )
         if ambient or top_bar or countdown:
             self._overlays.show(ambient, top_bar, countdown)
-        # Audio Only without HUD: nothing is drawn
+        # Audio Only without the panel: nothing is drawn
 
-    def _stop_visuals(self) -> None:
-        self._overlays.hide()
+    def _stop_visuals(self, finale: bool = False) -> None:
+        self._overlays.hide(finale=finale)
 
     def _prepare_sounds(self, cfg: Config) -> None:
-        start_pool = self._sound_pool(cfg, "start")
-        end_pool = self._sound_pool(cfg, "end")
-        self._chime.prepare((start_pool[0], cfg.custom_sound_path),
-                            (end_pool[0], cfg.custom_sound_end_path), cfg.sound_volume)
+        self._chime.prepare((self._sound_pool(cfg, "start")[0], cfg.custom_sound_path),
+                            (self._sound_pool(cfg, "end")[0], cfg.custom_sound_end_path), cfg.sound_volume)
 
     def _play(self, kind: str) -> None:
         cfg = self._config()
@@ -504,10 +487,10 @@ class EffectController(QObject):
             log.info("In a meeting — %s chime muted", kind)
             return
         if kind == "start":
-            sid = self._active_start_sound or cfg.sound_id
+            sid = self._active_start_sound or self._sound_pool(cfg, "start")[0]
             path = cfg.custom_sound_path
         else:
-            sid = self._active_end_sound or cfg.sound_end_id
+            sid = self._active_end_sound or self._sound_pool(cfg, "end")[0]
             path = cfg.custom_sound_end_path
         log.debug("Playing %s sound: %s (vol=%d%%)", kind, sid, cfg.sound_volume)
         self._chime.play(kind, sid, path, cfg.sound_volume)

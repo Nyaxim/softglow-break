@@ -6,14 +6,14 @@ import time
 from typing import Callable, Optional
 
 from PyQt6.QtCore import QObject, QRect, QRectF, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QActionGroup, QColor, QCursor, QGuiApplication, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QCursor, QGuiApplication, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QMenu, QProgressBar,
     QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
-from .config import ROTATE_DEFAULT_MODES, Config, active_effect_tokens
-from .i18n import format_elapsed_short, mode_label, state_label, tr
+from .config import Config, effect_choices
+from .i18n import effect_label, format_elapsed_short, state_label, tr
 from .icons import skip_icon, speaker_icon, start_icon
 from .theme import (
     ACCENT, ACCENT_TEXT, AURORA_GRAD_QSS, BG_GRAD_QSS, BORDER, BORDER_WARM,
@@ -139,7 +139,8 @@ class TrayFlyout(QWidget):
     postpone_clicked = pyqtSignal(int)      # seconds
     pause_clicked = pyqtSignal(object)      # seconds or None
     resume_clicked = pyqtSignal()
-    mode_changed = pyqtSignal(str)
+    visuals_toggled = pyqtSignal(bool)
+    rotate_toggled = pyqtSignal(bool)
     sound_toggled = pyqtSignal()
     update_clicked = pyqtSignal()
     settings_clicked = pyqtSignal()
@@ -258,15 +259,12 @@ class TrayFlyout(QWidget):
         self._mode_btn, self._mode_text = self._drop_button("")
         mode_menu = QMenu(self._mode_btn)
         mode_menu.setStyleSheet(FLYOUT_QSS)
-        self._mode_group = QActionGroup(self)
-        self._mode_group.setExclusive(True)
-        self._mode_actions: dict[str, QAction] = {}
-        for m in (*ROTATE_DEFAULT_MODES, "audio_only"):
-            act = mode_menu.addAction(mode_label(m))
-            act.setCheckable(True)
-            act.triggered.connect(lambda _=False, mode=m: self._on_mode_picked(mode))
-            self._mode_group.addAction(act)
-            self._mode_actions[m] = act
+        self._visuals_act = mode_menu.addAction(tr("menu.visuals"))
+        self._visuals_act.setCheckable(True)
+        self._visuals_act.triggered.connect(self.visuals_toggled)
+        self._rotate_act = mode_menu.addAction(tr("menu.effect_rotate"))
+        self._rotate_act.setCheckable(True)
+        self._rotate_act.triggered.connect(self.rotate_toggled)
         self._mode_btn.setMenu(mode_menu)
         drop_row.addWidget(self._pause_btn, 2)
         drop_row.addWidget(self._mode_btn, 3)
@@ -284,10 +282,6 @@ class TrayFlyout(QWidget):
         footer.addStretch(1)
         footer.addWidget(quit_btn)
         lay.addLayout(footer)
-
-    def _on_mode_picked(self, mode: str) -> None:
-        self.set_mode(mode)
-        self.mode_changed.emit(mode)
 
     @staticmethod
     def _drop_button(text: str) -> tuple[QPushButton, QLabel]:
@@ -321,14 +315,19 @@ class TrayFlyout(QWidget):
         self._update_btn.setToolTip(tr("upd.tip", ver=version))
         self._update_btn.setVisible(True)
 
-    def set_mode(self, mode: str, rotation_count: int = 1) -> None:
-        if mode != "audio_only" and rotation_count >= 2:
-            for act in self._mode_actions.values():
-                act.setChecked(False)
-            self._mode_text.setText(tr("flyout.effect_btn", mode=tr("flyout.effect_rotation", n=rotation_count)))
-        elif mode in self._mode_actions:
-            self._mode_actions[mode].setChecked(True)
-            self._mode_text.setText(tr("flyout.effect_btn", mode=mode_label(mode)))
+    def set_effects(self, cfg: Config) -> None:
+        """Button text + the two checkable menu items (visuals on, rotation on)."""
+        self._visuals_act.setChecked(cfg.visuals_enabled)
+        self._rotate_act.setChecked(cfg.effect_rotate)
+        self._rotate_act.setEnabled(cfg.visuals_enabled)
+        choices = effect_choices(cfg)
+        if not cfg.visuals_enabled:
+            text = tr("flyout.audio_only")
+        elif len(choices) >= 2:
+            text = tr("flyout.effect_btn", mode=tr("flyout.effect_rotation", n=len(choices)))
+        else:
+            text = tr("flyout.effect_btn", mode=effect_label(choices[0]))
+        self._mode_text.setText(text)
 
     def set_status(self, st: EngineStatus, show_since: bool = True) -> None:
         color = STATE_COLORS[st.state]
@@ -433,7 +432,8 @@ class TrayController(QObject):
     pause_requested = pyqtSignal(object)  # seconds or None
     resume_requested = pyqtSignal()
     test_requested = pyqtSignal()
-    mode_selected = pyqtSignal(str)
+    visuals_toggle_requested = pyqtSignal(bool)
+    effect_rotate_requested = pyqtSignal(bool)
     sound_toggle_requested = pyqtSignal()
     update_requested = pyqtSignal()
     settings_requested = pyqtSignal()
@@ -459,7 +459,7 @@ class TrayController(QObject):
     def _build(self) -> None:
         self._build_flyout()
         self._build_menu()
-        self.set_mode(self._config().visual_mode)
+        self.set_effects(self._config())
         self.set_sound(self._config().sound_enabled)
         self._flyout.set_update(self._update_version, self._update_pct)
 
@@ -470,7 +470,8 @@ class TrayController(QObject):
         fly.postpone_clicked.connect(self._emit_and_hide(fly, self.postpone_requested))
         fly.pause_clicked.connect(self._emit_and_hide(fly, self.pause_requested))
         fly.resume_clicked.connect(self._emit_and_hide(fly, self.resume_requested))
-        fly.mode_changed.connect(self._emit_and_hide(fly, self.mode_selected))
+        fly.visuals_toggled.connect(self.visuals_toggle_requested)   # flyout stays open
+        fly.rotate_toggled.connect(self.effect_rotate_requested)
         fly.sound_toggled.connect(self.sound_toggle_requested)   # flyout stays open
         fly.update_clicked.connect(self._emit_and_hide(fly, self.update_requested))
         fly.settings_clicked.connect(self._emit_and_hide(fly, self.settings_requested))
@@ -498,16 +499,12 @@ class TrayController(QObject):
         self._resume_action.triggered.connect(self.resume_requested)
 
         menu.addSeparator()
-        mode_menu = menu.addMenu(tr("menu.visual_mode"))
-        self._mode_group = QActionGroup(self)
-        self._mode_group.setExclusive(True)
-        self._mode_actions: dict[str, QAction] = {}
-        for m in (*ROTATE_DEFAULT_MODES, "audio_only"):
-            act = mode_menu.addAction(mode_label(m))
-            act.setCheckable(True)
-            act.triggered.connect(lambda _=False, mode=m: self.mode_selected.emit(mode))
-            self._mode_group.addAction(act)
-            self._mode_actions[m] = act
+        self._visuals_act = menu.addAction(tr("menu.visuals"))
+        self._visuals_act.setCheckable(True)
+        self._visuals_act.triggered.connect(self.visuals_toggle_requested)
+        self._rotate_act = menu.addAction(tr("menu.effect_rotate"))
+        self._rotate_act.setCheckable(True)
+        self._rotate_act.triggered.connect(self.effect_rotate_requested)
         self._test_action = menu.addAction(tr("menu.test"))
         self._test_action.setToolTip(tr("menu.test_tip"))
         self._test_action.triggered.connect(self.test_requested)
@@ -522,12 +519,10 @@ class TrayController(QObject):
         """Rebuild the flyout and menu in the current language."""
         old_flyout = self._flyout
         old_menu = self._menu
-        old_group = self._mode_group
         old_flyout.hide()
         self._build()
         old_flyout.deleteLater()
         old_menu.deleteLater()
-        old_group.deleteLater()
         self._icon_key = None
         if self._last_status is not None:
             self.update_status(self._last_status, self._last_test_active)
@@ -555,16 +550,11 @@ class TrayController(QObject):
         self._update_pct = downloading_pct
         self._flyout.set_update(version, downloading_pct)
 
-    def set_mode(self, mode: str) -> None:
-        cfg = self._config()
-        tokens = active_effect_tokens(cfg)
-        count = 0 if mode == "audio_only" else len(tokens)
-        self._flyout.set_mode(mode, count)
-        if count >= 2:
-            for act in self._mode_actions.values():
-                act.setChecked(False)
-        elif mode in self._mode_actions:
-            self._mode_actions[mode].setChecked(True)
+    def set_effects(self, cfg: Config) -> None:
+        self._flyout.set_effects(cfg)
+        self._visuals_act.setChecked(cfg.visuals_enabled)
+        self._rotate_act.setChecked(cfg.effect_rotate)
+        self._rotate_act.setEnabled(cfg.visuals_enabled)
 
     def update_status(self, st: EngineStatus, test_active: bool) -> None:
         key = (st.state, round(st.progress * 48))

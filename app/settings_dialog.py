@@ -1,8 +1,7 @@
 """Module D.3 — settings window (persisted to config.json by the app controller).
 
-Unified selection model (zero duplication, zero hidden overrides):
-  * 1 item ticked  = always that item.
-  * 2+ items ticked = Softglow Break alternates between them each break.
+Every choice (effect, color, panel corner, sounds) works the same way: a
+"rotate" switch; off = one item from a dropdown, on = the ticked items alternate.
 Same dark palette as the tray flyout (see theme.py); sidebar navigation; options
 that do not apply to the current choices are hidden instead of listed.
 """
@@ -10,10 +9,14 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Callable, Optional
 
 from PyQt6.QtCore import QCoreApplication, QEvent, QObject, QRectF, QRegularExpression, QSize, Qt, QTime, QTimer, QUrl
-from PyQt6.QtGui import QColor, QDesktopServices, QGuiApplication, QLinearGradient, QPainter, QRegularExpressionValidator
+from PyQt6.QtGui import (
+    QColor, QDesktopServices, QGuiApplication, QIcon, QLinearGradient, QPainter, QPixmap,
+    QRegularExpressionValidator,
+)
 from PyQt6.QtWidgets import (
     QAbstractButton, QAbstractSpinBox, QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox,
     QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -24,11 +27,10 @@ from PyQt6.QtWidgets import (
 from . import __version__
 from .audio import MAX_VOLUME, sound_choices
 from .config import (
-    AMBIENT_STYLES, BUILTIN_SOUND_IDS, EDGE_STYLE_GROUPS, EDGE_STYLES,
-    ROTATE_DEFAULT_COLORS, ROTATION_PERIODS, WARNING_PRESETS,
-    Config, join_csv, parse_csv,
+    AMBIENT_STYLES, CALM_SOUND_IDS, DEFAULT_COLORS, EFFECT_GROUPS, HUD_CORNERS, MAX_EDGE_DEPTH,
+    ROTATION_PERIODS, WARNING_PRESETS, Config, join_csv, parse_csv,
 )
-from .i18n import LANGUAGE_NAMES, LANGUAGES, corner_label, mode_label, tr
+from .i18n import LANGUAGE_NAMES, LANGUAGES, corner_label, effect_label, tr
 from .icons import start_icon
 from .keys import (
     MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MODIFIER_VKS, VK_BACKSPACE, VK_DELETE, VK_ESCAPE,
@@ -43,8 +45,8 @@ IDLE_PRESETS = (5, 10, 15, 20, 30)
 
 # (sound_id, custom_path, volume_pct, kind) → plays a preview
 PreviewFn = Callable[[str, str, int, str], None]
-# (mode, edge_style_or_None, color_or_None, unsaved_config_or_None) → short visual preview
-EffectPreviewFn = Callable[[str, Optional[str], Optional[str], Optional[Config]], None]
+# (effect_id, color_or_None, unsaved_config_or_None) → short visual preview
+EffectPreviewFn = Callable[[str, Optional[str], Optional[Config]], None]
 # Called with True while a shortcut field has keyboard focus (recording), so the app can
 # release its global hotkeys only for that moment, and with False afterwards.
 RecordingFn = Callable[[bool], None]
@@ -221,6 +223,7 @@ class PercentSlider(QWidget):
         super().__init__()
         self._slider = QSlider(Qt.Orientation.Horizontal)
         self._slider.setRange(lo, hi)
+        self._slider.setMinimumHeight(24)      # the round handle must not be clipped
         self._label = QLabel()
         self._label.setMinimumWidth(40)
         self._slider.valueChanged.connect(self._show)
@@ -460,6 +463,49 @@ def _switch_row(label_text: str, toggle: ToggleSwitch) -> QWidget:
     return row
 
 
+class _Collapsible(QWidget):
+    """One foldable group of the effects list:  ▸ Title  2/4 … [whole group]."""
+
+    def __init__(self, title: str) -> None:
+        super().__init__()
+        self._title = title
+        self._expanded = False
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(10)
+        self._btn = QPushButton(objectName="groupHead")
+        self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn.clicked.connect(lambda: self.set_expanded(not self._expanded))
+        self._count = QLabel(objectName="hint")
+        self.toggle_all = QPushButton(tr("rot.group_toggle"), objectName="flat")
+        self.toggle_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_all.setToolTip(tr("rot.group_toggle_tip"))
+        head.addWidget(self._btn)
+        head.addWidget(self._count)
+        head.addStretch(1)
+        head.addWidget(self.toggle_all)
+        self.body = QWidget()
+        self.grid = QGridLayout(self.body)
+        self.grid.setContentsMargins(20, 0, 0, 6)
+        self.grid.setHorizontalSpacing(14)
+        self.grid.setVerticalSpacing(5)
+        lay.addLayout(head)
+        lay.addWidget(self.body)
+        self.set_expanded(False)
+
+    def set_expanded(self, on: bool) -> None:
+        self._expanded = on
+        self.body.setVisible(on)
+        self._btn.setText(("▾  " if on else "▸  ") + self._title)
+
+    def set_count(self, n: int, total: int) -> None:
+        self._count.setText(f"{n}/{total}")
+        self._count.setStyleSheet("" if n else "color:#6B7280;")
+
+
 class _WheelToScroll(QObject):
     """Mouse wheel over a combo box, spin box or slider scrolls the page instead of
     changing the value (values change only by clicking or typing)."""
@@ -520,7 +566,6 @@ class SettingsDialog(QDialog):
         schedule.row(tr("timer.work"), self.work)
         schedule.row(tr("timer.break"), self.brk)
         schedule.row(tr("timer.postpone"), self.postpone_minutes)
-        schedule.row(tr("warn.time"), self.warning)
         schedule.row(None, _hint(tr("timer.hint")))
 
         self.media_keep = ToggleSwitch(small=True)
@@ -585,91 +630,104 @@ class SettingsDialog(QDialog):
         self._hours_hint = hours.row(None, _hint(tr("hours.hint")))
         self._hours = hours
 
-        # ========================== Appearance (1) ==========================
-        # 1) Master visual effects toggle (ON = visuals active, OFF = Audio Only)
+        # ============================ Effects (1) ===========================
+        # Master switch: off = Audio Only.
         self.visuals_toggle = ToggleSwitch()
         self.visuals_toggle.toggled.connect(self._update_visibility)
-        quiet_mode_card = _Card("")
-        quiet_mode_card.row(None, _toggle_row(tr("vis.visuals_title"), tr("vis.visuals_hint"),
-                                              self.visuals_toggle))
+        visuals_card = _Card("")
+        visuals_card.row(None, _toggle_row(tr("vis.visuals_title"), tr("vis.visuals_hint"), self.visuals_toggle))
 
-        # 2) Break effects: ONE grouped list. Every ticked item (each Edge Glow
-        #    animation and Warm Dim) has the same chance in the rotation.
-        self._style_boxes: dict[str, QCheckBox] = {}
-        self._mode_boxes: dict[str, QCheckBox] = {}     # full-screen modes (Warm Dim)
-        effects_widget = QWidget()
-        grid = QGridLayout(effects_widget)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(5)
-        grid_row = 0
+        # Break effect: one fixed effect (dropdown) or a rotation (foldable groups).
+        self.effect_rotate = ToggleSwitch(small=True)
+        self.effect_rotate.toggled.connect(self._update_visibility)
+        self.effect_fixed = self._effect_combo()
+        self.effect_fixed.currentIndexChanged.connect(self._update_visibility)
+        fixed_play = _play_button(tr("rot.preview_effect"), enabled=self._preview_effect_fn is not None)
+        fixed_play.clicked.connect(lambda: self._preview_effect(self.effect_fixed.currentData()))
+        effect_fixed_row = QWidget()
+        efl = QHBoxLayout(effect_fixed_row)
+        efl.setContentsMargins(0, 0, 0, 0)
+        efl.setSpacing(8)
+        efl.addWidget(self.effect_fixed, 1)
+        efl.addWidget(fixed_play)
 
-        def add_group(title_key: str, items: list[tuple[str, QCheckBox, Callable[[], None]]]) -> None:
-            nonlocal grid_row
-            head = QWidget()
-            hl = QHBoxLayout(head)
-            hl.setContentsMargins(0, 0, 0, 0)
-            hl.setSpacing(10)
-            hl.addWidget(QLabel(tr(title_key), objectName="groupTitle"))
-            if len(items) > 1:
-                toggle = QPushButton(tr("rot.group_toggle"), objectName="flat")
-                toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-                toggle.setToolTip(tr("rot.group_toggle_tip"))
-                boxes = [cb for _key, cb, _fn in items]
-                toggle.clicked.connect(lambda _=False, bx=boxes: self._toggle_group(bx))
-                hl.addWidget(toggle)
-            hl.addStretch(1)
-            grid.addWidget(head, grid_row, 0, 1, 2)
-            grid_row += 1
-            for idx, (_key, cb, preview_fn) in enumerate(items):
+        self._effect_boxes: dict[str, QCheckBox] = {}
+        self._effect_sections: list[tuple[_Collapsible, list[str]]] = []
+        effects_list = QWidget()
+        elv = QVBoxLayout(effects_list)
+        elv.setContentsMargins(0, 0, 0, 0)
+        elv.setSpacing(2)
+        for group, ids in EFFECT_GROUPS:
+            sec = _Collapsible(tr(f"group.{group}"))
+            boxes = []
+            for idx, eid in enumerate(ids):
+                cb = QCheckBox(effect_label(eid))
+                cb.toggled.connect(self._update_visibility)
+                self._effect_boxes[eid] = cb
+                boxes.append(cb)
                 cell = QWidget()
                 cl = QHBoxLayout(cell)
                 cl.setContentsMargins(0, 0, 0, 0)
                 cl.setSpacing(6)
-                cb.toggled.connect(self._update_visibility)
                 cl.addWidget(cb, 1)
                 if self._preview_effect_fn is not None:
                     play = _play_button(tr("rot.preview_effect"))
-                    play.clicked.connect(lambda _=False, fn=preview_fn: fn())
+                    play.clicked.connect(lambda _=False, e=eid: self._preview_effect(e))
                     cl.addWidget(play)
-                grid.addWidget(cell, grid_row + idx // 2, idx % 2)
-            grid_row += (len(items) + 1) // 2
-
-        for group, styles in EDGE_STYLE_GROUPS:
-            items = []
-            for sname in styles:
-                cb = QCheckBox(tr(f"style.{sname}"))
-                self._style_boxes[sname] = cb
-                items.append((sname, cb, lambda s_=sname: self._preview_effect("edge_glow", s_)))
-            add_group(f"group.{group}", items)
-        dim_box = QCheckBox(mode_label("warm_dim"))
-        self._mode_boxes["warm_dim"] = dim_box
-        add_group("group.fullscreen", [("warm_dim", dim_box, lambda: self._preview_effect("warm_dim", None))])
-
-        self._modes_badge = _badge()
-        self.rotation_period = _combo([(tr(f"rot.period.{p}"), p) for p in ROTATION_PERIODS])
+                sec.grid.addWidget(cell, idx // 2, idx % 2)
+            if len(ids) > 1:
+                sec.toggle_all.clicked.connect(lambda _=False, bx=boxes: self._toggle_group(bx))
+            else:
+                sec.toggle_all.hide()
+            self._effect_sections.append((sec, list(ids)))
+            elv.addWidget(sec)
+        effect_tools = QWidget()
+        etl = QHBoxLayout(effect_tools)
+        etl.setContentsMargins(0, 0, 0, 0)
+        etl.setSpacing(8)
+        for key, fn in (("rot.btn_all", lambda: self._check_all(self._effect_boxes, True)),
+                        ("rot.btn_none", lambda: self._check_all(self._effect_boxes, False)),
+                        ("rot.expand_all", lambda: self._expand_sections(True)),
+                        ("rot.collapse_all", lambda: self._expand_sections(False))):
+            b = QPushButton(tr(key))
+            b.clicked.connect(fn)
+            etl.addWidget(b)
+        etl.addStretch(1)
+        self._effects_badge = _badge()
         self.fade = _spin(200, 5000, 100, " ms")
         effect_card = _Card(tr("card.effect"))
-        effect_card.row(None, _hint(tr("pool.rule_hint")))
-        effect_card.row(None, self._select_buttons({**self._style_boxes, **self._mode_boxes}))
-        effect_card.row(None, effects_widget)
-        effect_card.row(None, self._modes_badge)
-        effect_card.row(tr("rot.period"), self.rotation_period)
-        effect_card.row(None, _hint(tr("rot.period_hint")))
+        effect_card.row(None, _switch_row(tr("eff.rotate"), self.effect_rotate))
+        self._effect_fixed_row = effect_card.row(tr("eff.fixed"), effect_fixed_row)
+        self._effect_tools_row = effect_card.row(None, effect_tools)
+        self._effect_list_row = effect_card.row(None, effects_list)
+        self._effect_badge_row = effect_card.row(None, self._effects_badge)
         effect_card.row(tr("vis.fade"), self.fade)
         self._effect_card = effect_card
 
-        # 3) Edge Glow look (shared by every animation)
+        # Edge Glow look (shared by every edge effect)
         self.blink_count = _spin(2, 5, 1, "")
         self.overlay_opacity = PercentSlider(5, 80)
-        self.edge_depth = PercentSlider(4, 20)
+        self.edge_depth = PercentSlider(4, MAX_EDGE_DEPTH)
         edge_card = _Card(tr("card.edge_look"))
         edge_card.row(tr("vis.blink_count"), self.blink_count)
         edge_card.row(tr("vis.edge_opacity"), self.overlay_opacity)
         edge_card.row(tr("vis.edge_depth"), self.edge_depth)
         self._edge_card = edge_card
 
-        # 4) Accent colors pool (shared by glow, bar, warning, countdown)
+        # Warm Dim
+        self.dim_color = ColorButton(cfg.dim_color, tr("vis.dim_dlg"))
+        self.dim_opacity = PercentSlider(5, 80)
+        self.dim_style = _combo([(tr(f"style.{x}"), x) for x in AMBIENT_STYLES])
+        dim_card = _Card(tr("mode.warm_dim"))
+        dim_card.row(tr("vis.dim_color"), self.dim_color)
+        dim_card.row(tr("vis.dim_opacity"), self.dim_opacity)
+        dim_card.row(tr("vis.style"), self.dim_style)
+        self._dim_card = dim_card
+
+        # Accent color (glow, panel, bar, warning): one color or a rotation.
+        self.color_rotate = ToggleSwitch(small=True)
+        self.color_rotate.toggled.connect(self._update_visibility)
+        self.color_fixed = QComboBox()
         self._colors_custom: list[str] = []
         self._color_boxes: dict[str, QCheckBox] = {}
         self._colors_container = QWidget()
@@ -686,22 +744,69 @@ class SettingsDialog(QDialog):
         acr.addWidget(add_color_btn)
         acr.addStretch(1)
         colors_card = _Card(tr("card.colors"))
-        colors_card.row(None, self._colors_container)
-        colors_card.row(None, self._colors_badge)
+        colors_card.row(None, _switch_row(tr("color.rotate"), self.color_rotate))
+        self._color_fixed_row = colors_card.row(tr("color.fixed"), self.color_fixed)
+        self._color_grid_row = colors_card.row(None, self._colors_container)
+        self._color_badge_row = colors_card.row(None, self._colors_badge)
         colors_card.row(None, add_color_row)
         self._colors_card = colors_card
 
-        # 5) Warm Dim card
-        self.dim_color = ColorButton(cfg.dim_color, tr("vis.dim_dlg"))
-        self.dim_opacity = PercentSlider(5, 80)
-        self.dim_style = _combo([(tr(f"style.{x}"), x) for x in AMBIENT_STYLES])
-        dim_card = _Card(tr("mode.warm_dim"))
-        dim_card.row(tr("vis.dim_color"), self.dim_color)
-        dim_card.row(tr("vis.dim_opacity"), self.dim_opacity)
-        dim_card.row(tr("vis.style"), self.dim_style)
-        self._dim_card = dim_card
+        # How often every rotation switches (effects, colors, panel corners, sounds)
+        self.rotation_period = _combo([(tr(f"rot.period.{p}"), p) for p in ROTATION_PERIODS])
+        rotation_card = _Card(tr("card.rotation"))
+        rotation_card.row(tr("rot.period"), self.rotation_period)
+        rotation_card.row(None, _hint(tr("rot.period_hint")))
+        self._rotation_card = rotation_card
 
-        # 7) Pre-break warning (visual appearance; timing lives on Breaks tab)
+        # ========================= Break panel (2) ==========================
+        self.hud_audio = ToggleSwitch(small=True)
+        self.hud_audio.toggled.connect(self._update_visibility)
+        self.show_counter = ToggleSwitch(small=True)
+        self.show_counter.toggled.connect(self._update_visibility)
+        self.corner_rotate = ToggleSwitch(small=True)
+        self.corner_rotate.toggled.connect(self._update_visibility)
+        self.corner_fixed = _combo([(corner_label(c), c) for c in HUD_CORNERS])
+        self._corner_boxes: dict[str, QCheckBox] = {}
+        corners_widget = QWidget()
+        cg = QGridLayout(corners_widget)
+        cg.setContentsMargins(0, 0, 0, 0)
+        cg.setHorizontalSpacing(18)
+        cg.setVerticalSpacing(6)
+        cells = {"top_left": (0, 0), "top_right": (0, 1), "bottom_left": (1, 0), "bottom_right": (1, 1)}
+        for corner in HUD_CORNERS:                      # dict order = pool order
+            cb = QCheckBox(corner_label(corner))
+            cb.toggled.connect(self._update_visibility)
+            self._corner_boxes[corner] = cb
+            cg.addWidget(cb, *cells[corner])
+        self._corners_badge = _badge()
+        self.show_since_break = ToggleSwitch(small=True)
+        self.countdown_clickable = ToggleSwitch(small=True)
+        counter = _Card(tr("card.countdown"))
+        self._hud_audio_row = counter.row(None, _switch_row(tr("vis.hud_audio"), self.hud_audio))
+        counter.row(None, _switch_row(tr("vis.show_counter"), self.show_counter))
+        counter.row(None, _hint(tr("vis.panel_hint")))
+        self._corner_rotate_row = counter.row(None, _switch_row(tr("corner.rotate"), self.corner_rotate))
+        self._corner_fixed_row = counter.row(tr("vis.corner"), self.corner_fixed)
+        self._corners_widget = counter.row(tr("vis.corner"), corners_widget)
+        self._corners_badge_row = counter.row(None, self._corners_badge)
+        self._since_break_row = counter.row(None, _switch_row(tr("vis.show_since_break"), self.show_since_break))
+        self._clickable_row = counter.row(None, _switch_row(tr("vis.countdown_clickable"), self.countdown_clickable))
+        self._clickable_hint = counter.row(None, _hint(tr("vis.countdown_clickable_hint")))
+        self._counter = counter
+
+        # Progress bar (follows the panel's corner edge)
+        self.show_bar = ToggleSwitch(small=True)
+        self.show_bar.toggled.connect(self._update_visibility)
+        self.bar_height = _spin(2, 12, 1, " px")
+        self.bar_opacity = PercentSlider(10, 100)
+        bar = _Card(tr("card.bar"))
+        bar.row(None, _switch_row(tr("vis.show_bar"), self.show_bar))
+        bar.row(tr("vis.bar_height"), self.bar_height)
+        bar.row(tr("vis.bar_opacity"), self.bar_opacity)
+        bar.row(None, _hint(tr("vis.bar_follows_corner")))
+        self._bar = bar
+
+        # Heads-up before a break: time and look in one place
         self.warning_opacity = PercentSlider(5, 60)
         self.warning_depth = PercentSlider(2, 20)
         self._warn_preview_btn = _play_button(tr("warn.preview"), enabled=self._preview_warning_fn is not None)
@@ -715,58 +820,18 @@ class SettingsDialog(QDialog):
         wpr.addStretch(1)
         self.shake_postpone = ToggleSwitch(small=True)
         warn = _Card(tr("card.warning"))
-        warn.row(tr("warn.opacity"), self.warning_opacity)
-        warn.row(tr("warn.depth"), self.warning_depth)
-        warn.row(None, warn_prev_row)
-        warn.row(None, _switch_row(tr("warn.shake"), self.shake_postpone))
-        warn.row(None, _hint(tr("warn.shake_hint")))
-        self._warn_hint = warn.row(None, _hint(tr("warn.hint")))
+        warn.row(tr("warn.time"), self.warning)
+        self._warn_rows = [
+            warn.row(tr("warn.opacity"), self.warning_opacity),
+            warn.row(tr("warn.depth"), self.warning_depth),
+            warn.row(None, warn_prev_row),
+            warn.row(None, _switch_row(tr("warn.shake"), self.shake_postpone)),
+            warn.row(None, _hint(tr("warn.shake_hint"))),
+            warn.row(None, _hint(tr("warn.hint"))),
+        ]
         self._warn = warn
 
-        # 8) Progress bar (follows active corner edge)
-        self.show_bar = ToggleSwitch(small=True)
-        self.show_bar.toggled.connect(self._update_visibility)
-        self.bar_height = _spin(2, 12, 1, " px")
-        self.bar_opacity = PercentSlider(10, 100)
-        bar = _Card(tr("card.bar"))
-        bar.row(None, _switch_row(tr("vis.show_bar"), self.show_bar))
-        bar.row(tr("vis.bar_height"), self.bar_height)
-        bar.row(tr("vis.bar_opacity"), self.bar_opacity)
-        bar.row(None, _hint(tr("vis.bar_follows_corner")))
-        self._bar = bar
-
-        # 9) Countdown & corners (2×2 screen-like checkboxes)
-        self.hud_audio = ToggleSwitch(small=True)
-        self.hud_audio.toggled.connect(self._update_visibility)
-        self.show_counter = ToggleSwitch(small=True)
-        self.show_counter.toggled.connect(self._update_visibility)
-        self._corner_boxes: dict[str, QCheckBox] = {}
-        corners_widget = QWidget()
-        cg = QGridLayout(corners_widget)
-        cg.setContentsMargins(0, 0, 0, 0)
-        cg.setHorizontalSpacing(18)
-        cg.setVerticalSpacing(6)
-        for corner, r, c_idx in (("top_left", 0, 0), ("top_right", 0, 1),
-                                 ("bottom_left", 1, 0), ("bottom_right", 1, 1)):
-            cb = QCheckBox(corner_label(corner))
-            cb.toggled.connect(self._update_visibility)
-            self._corner_boxes[corner] = cb
-            cg.addWidget(cb, r, c_idx)
-        self._corners_widget = corners_widget
-        self._corners_badge = _badge()
-        self.show_since_break = ToggleSwitch(small=True)
-        self.countdown_clickable = ToggleSwitch(small=True)
-        counter = _Card(tr("card.countdown"))
-        self._hud_audio_row = counter.row(None, _switch_row(tr("vis.hud_audio"), self.hud_audio))
-        counter.row(None, _switch_row(tr("vis.show_counter"), self.show_counter))
-        counter.row(tr("vis.corner"), corners_widget)
-        counter.row(None, self._corners_badge)
-        self._since_break_row = counter.row(None, _switch_row(tr("vis.show_since_break"), self.show_since_break))
-        self._clickable_row = counter.row(None, _switch_row(tr("vis.countdown_clickable"), self.countdown_clickable))
-        self._clickable_hint = counter.row(None, _hint(tr("vis.countdown_clickable_hint")))
-        self._counter = counter
-
-        # 10) Multi-monitor
+        # Multi-monitor
         self.hud_screen = _combo(self._screen_choices())
         self.effect_screens = _combo([(tr("scr.effect_all"), "all"), (tr("scr.effect_hud"), "hud")])
         screens_card = _Card(tr("card.screens"))
@@ -775,20 +840,21 @@ class SettingsDialog(QDialog):
         screens_card.row(None, _hint(tr("scr.hint")))
         self._screens_card = screens_card
 
-        # ============================ Sound (2) =============================
+        # ============================ Sound (3) =============================
         self.sound_toggle = ToggleSwitch()
         self.sound_toggle.toggled.connect(self._update_visibility)
+        self.sound_rotate = ToggleSwitch(small=True)
+        self.sound_rotate.toggled.connect(self._update_visibility)
         sound_master_card = _Card("")
         sound_master_card.row(None, _toggle_row(tr("snd.enable"), tr("snd.master_hint"), self.sound_toggle))
+        self._sound_rotate_row = sound_master_card.row(None, _switch_row(tr("snd.rotate"), self.sound_rotate))
 
-        (
-            self._sounds_start_card, self._sound_start_boxes, self._sounds_start_badge,
-            self.custom_start_path, self._custom_start_row, self._custom_start_hint,
-        ) = self._build_sound_pool_card(tr("card.sounds_start"), "start")
-        (
-            self._sounds_end_card, self._sound_end_boxes, self._sounds_end_badge,
-            self.custom_end_path, self._custom_end_row, self._custom_end_hint,
-        ) = self._build_sound_pool_card(tr("card.sounds_end"), "end")
+        self._snd_start = self._build_sound_card(tr("card.sounds_start"), "start")
+        self._snd_end = self._build_sound_card(tr("card.sounds_end"), "end")
+        self.custom_start_path = self._snd_start.custom_edit
+        self.custom_end_path = self._snd_end.custom_edit
+        self._sounds_start_card = self._snd_start.card
+        self._sounds_end_card = self._snd_end.card
 
         self.volume = PercentSlider(0, MAX_VOLUME)
         open_folder = QPushButton(tr("snd.open_folder"))
@@ -865,12 +931,12 @@ class SettingsDialog(QDialog):
         # ============================ Assemble ==============================
         pages = [
             (tr("nav.breaks"), [schedule, micro, away, calls, hours]),                  # 0
-            (tr("nav.appearance"), [quiet_mode_card, effect_card, edge_card,
-                                    colors_card, dim_card, warn,
-                                    bar, counter, screens_card]),                       # 1
+            (tr("nav.effects"), [visuals_card, effect_card, edge_card, dim_card,
+                                 colors_card, rotation_card]),                          # 1
+            (tr("nav.panel"), [counter, bar, warn, screens_card]),                      # 2
             (tr("nav.sound"), [sound_master_card, self._sounds_start_card,
-                                 self._sounds_end_card, vol_card]),             # 2
-            (tr("nav.general"), [general, updates, hk, privacy]),                       # 3
+                               self._sounds_end_card, vol_card]),                       # 3
+            (tr("nav.general"), [general, updates, hk, privacy]),                       # 4
         ]
         self._nav = QListWidget(objectName="nav")
         self._nav.setFixedWidth(170)
@@ -952,33 +1018,63 @@ class SettingsDialog(QDialog):
         for cb in boxes:
             cb.setChecked(target)
 
-    def _picked_styles(self) -> list[str]:
-        return [s for s, cb in self._style_boxes.items() if cb.isChecked()]
+    @staticmethod
+    def _check_all(boxes: dict[str, QCheckBox], on: bool) -> None:
+        for cb in boxes.values():
+            if cb.isEnabled():
+                cb.setChecked(on)
 
-    def _picked_modes(self) -> list[str]:
-        """Modes behind the ticked items: Edge Glow if any animation, plus Warm Dim."""
-        modes = ["edge_glow"] if self._picked_styles() else []
-        modes += [m for m, cb in self._mode_boxes.items() if cb.isChecked()]
-        return modes
+    def _expand_sections(self, on: bool) -> None:
+        for sec, _ids in self._effect_sections:
+            sec.set_expanded(on)
 
     @staticmethod
-    def _select_buttons(boxes: dict[str, QCheckBox]) -> QWidget:
-        row = QWidget()
-        lay = QHBoxLayout(row)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
-        all_btn = QPushButton(tr("rot.btn_all"))
-        all_btn.clicked.connect(lambda: [cb.setChecked(True) for cb in boxes.values() if cb.isEnabled()])
-        none_btn = QPushButton(tr("rot.btn_none"))
-        none_btn.clicked.connect(lambda: [cb.setChecked(False) for cb in boxes.values() if cb.isEnabled()])
-        lay.addWidget(all_btn)
-        lay.addWidget(none_btn)
-        lay.addStretch(1)
-        return row
+    def _effect_combo() -> QComboBox:
+        """All effects in one dropdown, with the group names as non-selectable headers."""
+        combo = QComboBox()
+        combo.setMaxVisibleItems(24)
+        model = combo.model()
+        for group, ids in EFFECT_GROUPS:
+            combo.addItem(tr(f"group.{group}"), None)
+            head = model.item(combo.count() - 1)          # type: ignore[attr-defined]
+            head.setEnabled(False)
+            font = head.font()
+            font.setBold(True)
+            head.setFont(font)
+            for eid in ids:
+                combo.addItem(effect_label(eid), eid)
+        return combo
 
-    def _build_sound_pool_card(
-        self, title: str, kind: str
-    ) -> tuple[_Card, dict[str, QCheckBox], QLabel, QLineEdit, QWidget, QWidget]:
+    def _picked(self, boxes: dict[str, QCheckBox]) -> list[str]:
+        return [k for k, cb in boxes.items() if cb.isChecked()]
+
+    def _effect_choices(self) -> list[str]:
+        """Effects the current dialog state would use."""
+        if self.effect_rotate.isChecked():
+            return self._picked(self._effect_boxes)
+        fixed = self.effect_fixed.currentData()
+        return [fixed] if fixed else []
+
+    def _color_choices(self) -> list[str]:
+        if self.color_rotate.isChecked():
+            return self._picked(self._color_boxes)
+        fixed = self.color_fixed.currentData()
+        return [fixed] if fixed else []
+
+    def _build_sound_card(self, title: str, kind: str) -> SimpleNamespace:
+        fixed = QComboBox()
+        for sid, label in sound_choices():
+            fixed.addItem(label, sid)
+        fixed.currentIndexChanged.connect(self._update_visibility)
+        play = _play_button(tr("snd.preview"))
+        play.clicked.connect(lambda _=False: self._preview_sound(fixed.currentData(), kind))
+        fixed_row = QWidget()
+        frl = QHBoxLayout(fixed_row)
+        frl.setContentsMargins(0, 0, 0, 0)
+        frl.setSpacing(8)
+        frl.addWidget(fixed, 1)
+        frl.addWidget(play)
+
         boxes: dict[str, QCheckBox] = {}
         grid_widget = QWidget()
         grid = QGridLayout(grid_widget)
@@ -992,10 +1088,10 @@ class SettingsDialog(QDialog):
             cl.setSpacing(6)
             cb = QCheckBox(label)
             cb.toggled.connect(self._update_visibility)
-            play = _play_button(tr("snd.preview"))
-            play.clicked.connect(lambda _=False, s=sid, k=kind: self._preview_sound(s, k))
+            p = _play_button(tr("snd.preview"))
+            p.clicked.connect(lambda _=False, s=sid, k=kind: self._preview_sound(s, k))
             cl.addWidget(cb, 1)
-            cl.addWidget(play)
+            cl.addWidget(p)
             boxes[sid] = cb
             grid.addWidget(cell, idx // 2, idx % 2)
 
@@ -1003,33 +1099,32 @@ class SettingsDialog(QDialog):
         bl = QHBoxLayout(btns)
         bl.setContentsMargins(0, 0, 0, 0)
         bl.setSpacing(8)
-        std_btn = QPushButton(tr("snd.btn_standard"))
-        std_btn.clicked.connect(lambda: self._select_standard_sounds(boxes))
+        calm_btn = QPushButton(tr("snd.btn_calm"))
+        calm_btn.clicked.connect(lambda: [cb.setChecked(sid in CALM_SOUND_IDS) for sid, cb in boxes.items()])
         all_btn = QPushButton(tr("rot.btn_all"))
-        all_btn.clicked.connect(lambda: [cb.setChecked(True) for cb in boxes.values()])
+        all_btn.clicked.connect(lambda: [cb.setChecked(sid != "custom") for sid, cb in boxes.items()])
         none_btn = QPushButton(tr("rot.btn_none"))
         none_btn.clicked.connect(lambda: [cb.setChecked(False) for cb in boxes.values()])
-        bl.addWidget(std_btn)
-        bl.addWidget(all_btn)
-        bl.addWidget(none_btn)
+        for b in (calm_btn, all_btn, none_btn):
+            bl.addWidget(b)
         bl.addStretch(1)
 
         badge = _badge()
         custom_edit, custom_row = self._custom_picker()
         card = _Card(title)
-        card.row(None, _hint(tr("pool.rule_hint")))
-        card.row(None, btns)
-        card.row(None, grid_widget)
-        card.row(None, badge)
-        card.row(tr("snd.custom_file"), custom_row)
-        custom_hint = card.row(None, _hint(tr("snd.hint")))
-        return card, boxes, badge, custom_edit, custom_row, custom_hint
+        ns = SimpleNamespace(card=card, fixed=fixed, boxes=boxes, badge=badge, custom_edit=custom_edit)
+        ns.fixed_row = card.row(tr("snd.fixed"), fixed_row)
+        ns.btns = card.row(None, btns)
+        ns.grid = card.row(None, grid_widget)
+        ns.badge_row = card.row(None, badge)
+        ns.custom_row = card.row(tr("snd.custom_file"), custom_row)
+        ns.custom_hint = card.row(None, _hint(tr("snd.hint")))
+        return ns
 
-    @staticmethod
-    def _select_standard_sounds(boxes: dict[str, QCheckBox]) -> None:
-        builtins = set(BUILTIN_SOUND_IDS)
-        for sid, cb in boxes.items():
-            cb.setChecked(sid in builtins)
+    def _sound_picks(self, ns: SimpleNamespace) -> list[str]:
+        if self.sound_rotate.isChecked():
+            return self._picked(ns.boxes)
+        return [ns.fixed.currentData()]
 
     @staticmethod
     def _pool_status_text(labels: list[str]) -> str:
@@ -1043,71 +1138,81 @@ class SettingsDialog(QDialog):
         if self._loading:
             return
         audio = not self.visuals_toggle.isChecked()
-        picked_modes = self._picked_modes()
-        edge = (not audio) and ("edge_glow" in picked_modes)
-        dim = (not audio) and ("warm_dim" in picked_modes)
+        effects = self._effect_choices()
+        edge = (not audio) and any(e != "warm_dim" for e in effects)
+        dim = (not audio) and "warm_dim" in effects
         hud_shown = (not audio) or self.hud_audio.isChecked()
         bar_on = self.show_bar.isChecked() and hud_shown
         counter_on = self.show_counter.isChecked() and hud_shown
-        warn_on = (self.warning.currentData() or "0") != "0" and not audio
+        warn_on = (self.warning.currentData() or "0") != "0"
 
+        # --- effects page
+        rot_e = self.effect_rotate.isChecked()
         self._effect_card.setVisible(not audio)
+        for w in (self._effect_tools_row, self._effect_list_row, self._effect_badge_row):
+            self._effect_card.show_row(w, rot_e)
+        self._effect_card.show_row(self._effect_fixed_row, not rot_e)
+        for sec, ids in self._effect_sections:
+            sec.set_count(sum(self._effect_boxes[e].isChecked() for e in ids), len(ids))
+        picked_effects = self._picked(self._effect_boxes)
+        if len(picked_effects) == 1:
+            self._effects_badge.setText(tr("pool.fixed", name=effect_label(picked_effects[0])))
+        elif picked_effects:
+            self._effects_badge.setText(tr("pool.alternating_equal", n=len(picked_effects)))
+        else:
+            self._effects_badge.setText(tr("pool.empty"))
         self._edge_card.setVisible(edge)
+        self._edge_card.show_row(self.blink_count, "blink_stay" in effects)
         self._dim_card.setVisible(dim)
-        self._colors_card.setVisible(edge or bar_on or warn_on or counter_on)
-        self._warn.setVisible(warn_on)
-        self._bar.setVisible(hud_shown)
+
+        rot_c = self.color_rotate.isChecked()
+        self._colors_card.setVisible((not audio) or bar_on or counter_on or warn_on)
+        self._colors_card.show_row(self._color_fixed_row, not rot_c)
+        self._colors_card.show_row(self._color_grid_row, rot_c)
+        self._colors_card.show_row(self._color_badge_row, rot_c)
+        self._colors_badge.setText(self._pool_status_text(self._picked(self._color_boxes)) or tr("pool.empty"))
+
+        # --- break panel page
         self._counter.show_row(self._hud_audio_row, audio)
-
-        picked_styles = self._picked_styles()
-        self._edge_card.show_row(
-            self.blink_count,
-            "blink_stay" in picked_styles,
-        )
-
+        rot_k = self.corner_rotate.isChecked()
+        corner_used = counter_on or bar_on
+        self._counter.show_row(self._corner_rotate_row, corner_used)
+        self._counter.show_row(self._corner_fixed_row, corner_used and not rot_k)
+        self._counter.show_row(self._corners_widget, corner_used and rot_k)
+        self._counter.show_row(self._corners_badge_row, corner_used and rot_k)
+        self._corners_badge.setText(self._pool_status_text(
+            [corner_label(c) for c in self._picked(self._corner_boxes)]) or tr("pool.empty"))
+        for w in (self._since_break_row, self._clickable_row, self._clickable_hint):
+            self._counter.show_row(w, counter_on)
+        self._bar.setVisible(hud_shown)
         self._bar.show_row(self.bar_height, bar_on)
         self._bar.show_row(self.bar_opacity, bar_on)
+        self._warn.setVisible(not audio)
+        for w in self._warn_rows:
+            self._warn.show_row(w, warn_on)
 
-        self._counter.show_row(self._corners_widget, counter_on)
-        self._counter.show_row(self._corners_badge, counter_on)
-        self._counter.show_row(self._since_break_row, counter_on)
-        self._counter.show_row(self._clickable_row, counter_on)
-        self._counter.show_row(self._clickable_hint, counter_on)
-
-        # Live pool badges
-        flat_labels: list[str] = []
-        if "edge_glow" in picked_modes:
-            flat_labels.extend(tr(f"style.{s}") for s in picked_styles)
-        if "warm_dim" in picked_modes:
-            flat_labels.append(mode_label("warm_dim"))
-        if len(flat_labels) == 1:
-            self._modes_badge.setText(tr("pool.fixed", name=flat_labels[0]))
-        elif len(flat_labels) >= 2:
-            self._modes_badge.setText(tr("pool.alternating_equal", n=len(flat_labels)))
-        else:
-            self._modes_badge.setText("")
-        picked_colors = [c for c, cb in self._color_boxes.items() if cb.isChecked()]
-        self._colors_badge.setText(self._pool_status_text(picked_colors))
-        picked_corners = [c for c, cb in self._corner_boxes.items() if cb.isChecked()]
-        self._corners_badge.setText(self._pool_status_text([corner_label(c) for c in picked_corners]))
-        sound_labels = {sid: label for sid, label in sound_choices()}
-        picked_start_sounds = [sid for sid, cb in self._sound_start_boxes.items() if cb.isChecked()]
-        picked_end_sounds = [sid for sid, cb in self._sound_end_boxes.items() if cb.isChecked()]
-        self._sounds_start_badge.setText(self._pool_status_text([sound_labels.get(s, s) for s in picked_start_sounds]))
-        self._sounds_end_badge.setText(self._pool_status_text([sound_labels.get(s, s) for s in picked_end_sounds]))
-
-        # Sound page master toggle greys out cards below when off.
+        # --- sound page
         snd_on = self.sound_toggle.isChecked()
-        for card in (self._sounds_start_card, self._sounds_end_card, self._vol_card):
-            card.setEnabled(snd_on)
-        cs = "custom" in picked_start_sounds
-        ce = "custom" in picked_end_sounds
-        self._sounds_start_card.show_row(self._custom_start_row, cs)
-        self._sounds_start_card.show_row(self._custom_start_hint, cs)
-        self._sounds_end_card.show_row(self._custom_end_row, ce)
-        self._sounds_end_card.show_row(self._custom_end_hint, ce)
+        rot_s = self.sound_rotate.isChecked()
+        self._sound_rotate_row.setEnabled(snd_on)
+        sound_labels = dict(sound_choices())
+        for ns in (self._snd_start, self._snd_end):
+            ns.card.setEnabled(snd_on)
+            ns.card.show_row(ns.fixed_row, not rot_s)
+            for w in (ns.btns, ns.grid, ns.badge_row):
+                ns.card.show_row(w, rot_s)
+            picks = self._picked(ns.boxes)
+            ns.badge.setText(self._pool_status_text([sound_labels.get(s, s) for s in picks]) or tr("pool.empty"))
+            custom = "custom" in self._sound_picks(ns)
+            ns.card.show_row(ns.custom_row, custom)
+            ns.card.show_row(ns.custom_hint, custom)
+        self._vol_card.setEnabled(snd_on)
 
-        # Breaks page visibility
+        # One period for every rotation, shown while anything rotates.
+        self._rotation_card.setVisible(
+            ((not audio) and (rot_e or rot_c)) or (corner_used and rot_k) or (snd_on and rot_s))
+
+        # --- breaks / general pages
         self._hk.show_row(self.pause_minutes, self.hk_pause_on.isChecked())
         mo = self.micro_on.isChecked()
         for w in (self.micro_every, self.micro_secs, self.micro_style, self.micro_color, self._micro_hint):
@@ -1119,17 +1224,20 @@ class SettingsDialog(QDialog):
         self._away.show_row(self._media_strict_row, self.media_keep.isChecked())
         self._away.show_row(self._strict_hint, self.media_keep.isChecked())
 
-    def _rebuild_colors(self, checked: set[str]) -> None:
+    def _rebuild_colors(self, checked: set[str], fixed: Optional[str] = None) -> None:
+        """Rebuild the rotation grid and the fixed-color dropdown (defaults + own colors)."""
+        if fixed is None:
+            fixed = self.color_fixed.currentData()
         while self._colors_grid.count():
             item = self._colors_grid.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
         self._color_boxes.clear()
-        defaults_upper = {c.upper() for c in ROTATE_DEFAULT_COLORS}
-        all_colors = [c.upper() for c in ROTATE_DEFAULT_COLORS] + [
-            c.upper() for c in self._colors_custom if c.upper() not in defaults_upper
-        ]
+        defaults_upper = [c.upper() for c in DEFAULT_COLORS]
+        all_colors = defaults_upper + [c.upper() for c in self._colors_custom if c.upper() not in defaults_upper]
+        if fixed and fixed.upper() not in all_colors:
+            all_colors.append(fixed.upper())
         for idx, hex_c in enumerate(all_colors):
             cell = QWidget()
             cl = QHBoxLayout(cell)
@@ -1141,10 +1249,9 @@ class SettingsDialog(QDialog):
             swatch = QFrame()
             swatch.setFixedSize(22, 16)
             swatch.setStyleSheet(f"background:{hex_c}; border:1px solid #3A3F47; border-radius:4px;")
-            lbl = QLabel(hex_c)
             cl.addWidget(cb)
             cl.addWidget(swatch)
-            cl.addWidget(lbl)
+            cl.addWidget(QLabel(hex_c))
             if hex_c not in defaults_upper:
                 rm = QPushButton("×")
                 rm.setFixedSize(22, 22)
@@ -1154,6 +1261,14 @@ class SettingsDialog(QDialog):
             cl.addStretch(1)
             self._color_boxes[hex_c] = cb
             self._colors_grid.addWidget(cell, idx // 2, idx % 2)
+        self.color_fixed.blockSignals(True)
+        self.color_fixed.clear()
+        for hex_c in all_colors:
+            pm = QPixmap(18, 12)
+            pm.fill(QColor(hex_c))
+            self.color_fixed.addItem(QIcon(pm), hex_c, hex_c)
+        self._set_combo(self.color_fixed, (fixed or all_colors[0]).upper())
+        self.color_fixed.blockSignals(False)
 
     def _add_color(self) -> None:
         for i, c in enumerate(PRESET_COLORS):
@@ -1165,31 +1280,55 @@ class SettingsDialog(QDialog):
         try:
             if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selectedColor().isValid():
                 hex_c = dlg.selectedColor().name().upper()
-                checked = {c for c, cb in self._color_boxes.items() if cb.isChecked()}
+                checked = set(self._picked(self._color_boxes))
                 checked.add(hex_c)
-                defaults = {c.upper() for c in ROTATE_DEFAULT_COLORS}
-                if hex_c not in defaults and hex_c not in self._colors_custom:
+                if hex_c not in {c.upper() for c in DEFAULT_COLORS} and hex_c not in self._colors_custom:
                     self._colors_custom.append(hex_c)
-                self._rebuild_colors(checked)
+                # A new color is ticked in the rotation and becomes the fixed color.
+                self._rebuild_colors(checked, hex_c)
                 self._update_visibility()
         finally:
             dlg.deleteLater()
 
     def _remove_color(self, hex_c: str) -> None:
-        checked = {c for c, cb in self._color_boxes.items() if cb.isChecked() and c != hex_c}
+        checked = {c for c in self._picked(self._color_boxes) if c != hex_c}
         self._colors_custom = [c for c in self._colors_custom if c.upper() != hex_c.upper()]
-        self._rebuild_colors(checked)
+        fixed = self.color_fixed.currentData()
+        self._rebuild_colors(checked, None if fixed == hex_c else fixed)
+        if fixed == hex_c:
+            self.color_fixed.setCurrentIndex(0)
         self._update_visibility()
+
+    def _choice_fields(self, prev: Config) -> dict:
+        """Effect / color / corner / sound choices as Config fields. Pools are kept
+        even while their rotation is off, so switching it back on restores them."""
+        return dict(
+            visuals_enabled=self.visuals_toggle.isChecked(),
+            effect_rotate=self.effect_rotate.isChecked(),
+            effect_fixed=self.effect_fixed.currentData() or prev.effect_fixed,
+            effect_pool=join_csv(self._picked(self._effect_boxes)),
+            color_rotate=self.color_rotate.isChecked(),
+            color_fixed=(self.color_fixed.currentData() or prev.color_fixed).upper(),
+            color_pool=join_csv(self._picked(self._color_boxes)),
+            colors_custom=join_csv(self._colors_custom),
+            corner_rotate=self.corner_rotate.isChecked(),
+            corner_fixed=self.corner_fixed.currentData() or prev.corner_fixed,
+            corner_pool=join_csv(self._picked(self._corner_boxes)),
+            rotation_period=self.rotation_period.currentData(),
+            sound_rotate=self.sound_rotate.isChecked(),
+            sound_start_fixed=self._snd_start.fixed.currentData() or prev.sound_start_fixed,
+            sound_end_fixed=self._snd_end.fixed.currentData() or prev.sound_end_fixed,
+            sound_start_pool=join_csv(self._picked(self._snd_start.boxes)),
+            sound_end_pool=join_csv(self._picked(self._snd_end.boxes)),
+        )
 
     def _draft_config(self) -> Config:
         """The saved config with the look-related values currently shown in the
         dialog, so ▶ previews match what the user sees before pressing Save."""
-        picked_colors = [c for c, cb in self._color_boxes.items() if cb.isChecked()]
-        picked_corners = [c for c, cb in self._corner_boxes.items() if cb.isChecked()]
         prev = self._result
         return replace(
             prev,
-            overlay_color=(picked_colors[0] if picked_colors else prev.overlay_color).upper(),
+            **self._choice_fields(prev),
             overlay_opacity=self.overlay_opacity.fraction(),
             edge_depth=self.edge_depth.int_value(),
             blink_count=self.blink_count.value(),
@@ -1201,7 +1340,6 @@ class SettingsDialog(QDialog):
             fade_ms=self.fade.value(),
             show_top_bar=self.show_bar.isChecked(),
             show_countdown=self.show_counter.isChecked(),
-            hud_corner=picked_corners[0] if picked_corners else prev.hud_corner,
             show_since_break=self.show_since_break.isChecked(),
             countdown_clickable=self.countdown_clickable.isChecked(),
             warning_opacity=self.warning_opacity.fraction(),
@@ -1211,14 +1349,12 @@ class SettingsDialog(QDialog):
             exclude_from_capture=self.exclude_capture.isChecked(),
         ).validated()
 
-    def _preview_effect(self, mode: str, style: Optional[str]) -> None:
-        if self._preview_effect_fn is None:
+    def _preview_effect(self, effect: Optional[str]) -> None:
+        if self._preview_effect_fn is None or not effect:
             return
+        colors = self._color_choices()
         draft = self._draft_config()
-        if mode == "edge_glow" and style is None:
-            picked_styles = self._picked_styles()
-            style = picked_styles[0] if picked_styles else draft.edge_style
-        self._preview_effect_fn(mode, style, draft.overlay_color, draft)
+        self._preview_effect_fn(effect, colors[0] if colors else None, draft)
 
     def _preview_warning(self) -> None:
         if self._preview_warning_fn is not None:
@@ -1293,17 +1429,16 @@ class SettingsDialog(QDialog):
             self.call_mute.setChecked(c.call_mutes_sound)
             self.media_strict.setChecked(c.media_require_wake_lock)
 
-            self.visuals_toggle.setChecked(c.visual_mode != "audio_only")
-            saved_modes = set(parse_csv(c.rotate_effects_pool))
-            for m, cb in self._mode_boxes.items():
-                cb.setChecked(m in saved_modes)
+            self.visuals_toggle.setChecked(c.visuals_enabled)
+            self.effect_rotate.setChecked(c.effect_rotate)
+            self._set_combo(self.effect_fixed, c.effect_fixed)
+            saved_effects = set(parse_csv(c.effect_pool))
+            for eid, cb in self._effect_boxes.items():
+                cb.setChecked(eid in saved_effects)
             self._set_combo(self.rotation_period, c.rotation_period)
-            # Animations are part of the pool only while Edge Glow is.
-            saved_styles = set(parse_csv(c.rotate_edge_styles_pool)) if "edge_glow" in saved_modes else set()
-            for sname, cb in self._style_boxes.items():
-                cb.setChecked(sname in saved_styles)
-            self._colors_custom = [col.upper() for col in parse_csv(c.rotate_colors_custom)]
-            self._rebuild_colors({col.upper() for col in parse_csv(c.rotate_colors_pool)})
+            self.color_rotate.setChecked(c.color_rotate)
+            self._colors_custom = [col.upper() for col in parse_csv(c.colors_custom)]
+            self._rebuild_colors({col.upper() for col in parse_csv(c.color_pool)}, c.color_fixed)
 
             self.overlay_opacity.set_fraction(c.overlay_opacity)
             self.edge_depth.set_int(c.edge_depth)
@@ -1316,7 +1451,9 @@ class SettingsDialog(QDialog):
             self.blink_count.setValue(c.blink_count)
             self.show_bar.setChecked(c.show_top_bar)
             self.show_counter.setChecked(c.show_countdown)
-            saved_corners = set(parse_csv(c.hud_corners_pool))
+            self.corner_rotate.setChecked(c.corner_rotate)
+            self._set_combo(self.corner_fixed, c.corner_fixed)
+            saved_corners = set(parse_csv(c.corner_pool))
             for corner, cb in self._corner_boxes.items():
                 cb.setChecked(corner in saved_corners)
             self.show_since_break.setChecked(c.show_since_break)
@@ -1324,12 +1461,13 @@ class SettingsDialog(QDialog):
             self.countdown_clickable.setChecked(c.countdown_clickable)
 
             self.sound_toggle.setChecked(c.sound_enabled)
-            saved_start_sounds = set(parse_csv(c.rotate_sounds_pool)) or set(BUILTIN_SOUND_IDS)
-            for sid, cb in self._sound_start_boxes.items():
-                cb.setChecked(sid in saved_start_sounds)
-            saved_end_sounds = set(parse_csv(c.rotate_sounds_end_pool)) or set(BUILTIN_SOUND_IDS)
-            for sid, cb in self._sound_end_boxes.items():
-                cb.setChecked(sid in saved_end_sounds)
+            self.sound_rotate.setChecked(c.sound_rotate)
+            for ns, fixed, pool in ((self._snd_start, c.sound_start_fixed, c.sound_start_pool),
+                                    (self._snd_end, c.sound_end_fixed, c.sound_end_pool)):
+                self._set_combo(ns.fixed, fixed)
+                saved = set(parse_csv(pool))
+                for sid, cb in ns.boxes.items():
+                    cb.setChecked(sid in saved)
             self.custom_start_path.setText(c.custom_sound_path)
             self.custom_end_path.setText(c.custom_sound_end_path)
             self.volume.set_int(c.sound_volume)
@@ -1379,48 +1517,33 @@ class SettingsDialog(QDialog):
             durations[name] = v
 
         audio_only = not self.visuals_toggle.isChecked()
-        picked_modes = self._picked_modes()
-        picked_styles = self._picked_styles()
-        picked_colors = [c for c, cb in self._color_boxes.items() if cb.isChecked()]
-        picked_corners = [c for c, cb in self._corner_boxes.items() if cb.isChecked()]
-        picked_start_sounds = [s for s, cb in self._sound_start_boxes.items() if cb.isChecked()]
-        picked_end_sounds = [s for s, cb in self._sound_end_boxes.items() if cb.isChecked()]
-
         if not audio_only:
-            if not picked_modes:
+            if self.effect_rotate.isChecked() and not self._picked(self._effect_boxes):
                 self._go_to(1, self._effect_card)
                 QMessageBox.warning(self, tr("val.invalid_value"), tr("val.rot_effects"))
                 return
-            if self._colors_card.isVisible() and not picked_colors:
-                self._go_to(1, self._colors_card)
-                QMessageBox.warning(self, tr("val.invalid_value"), tr("val.rot_colors"))
-                return
-        if self.show_counter.isChecked() and (not audio_only or self.hud_audio.isChecked()) and not picked_corners:
-            self._go_to(1, self._counter)
+        if self._colors_card.isVisible() and self.color_rotate.isChecked() and not self._picked(self._color_boxes):
+            self._go_to(1, self._colors_card)
+            QMessageBox.warning(self, tr("val.invalid_value"), tr("val.rot_colors"))
+            return
+        hud_shown = not audio_only or self.hud_audio.isChecked()
+        if (hud_shown and (self.show_counter.isChecked() or self.show_bar.isChecked())
+                and self.corner_rotate.isChecked() and not self._picked(self._corner_boxes)):
+            self._go_to(2, self._counter)
             QMessageBox.warning(self, tr("val.invalid_value"), tr("val.corners_empty"))
             return
 
         if self.sound_toggle.isChecked():
-            if not picked_start_sounds:
-                self._go_to(2, self._sounds_start_card)
-                QMessageBox.warning(self, tr("val.invalid_value"), tr("val.rot_sounds"))
-                return
-            if "custom" in picked_start_sounds and not re.search(
-                r"\.wav$", self.custom_start_path.text().strip(), re.IGNORECASE
-            ):
-                self._go_to(2, self.custom_start_path)
-                QMessageBox.warning(self, tr("val.custom_title"), tr("val.custom_msg"))
-                return
-            if not picked_end_sounds:
-                self._go_to(2, self._sounds_end_card)
-                QMessageBox.warning(self, tr("val.invalid_value"), tr("val.rot_sounds"))
-                return
-            if "custom" in picked_end_sounds and not re.search(
-                r"\.wav$", self.custom_end_path.text().strip(), re.IGNORECASE
-            ):
-                self._go_to(2, self.custom_end_path)
-                QMessageBox.warning(self, tr("val.custom_title"), tr("val.custom_msg"))
-                return
+            for ns in (self._snd_start, self._snd_end):
+                picks = self._sound_picks(ns)
+                if not picks:
+                    self._go_to(3, ns.card)
+                    QMessageBox.warning(self, tr("val.invalid_value"), tr("val.rot_sounds"))
+                    return
+                if "custom" in picks and not re.search(r"\.wav$", ns.custom_edit.text().strip(), re.IGNORECASE):
+                    self._go_to(3, ns.custom_edit)
+                    QMessageBox.warning(self, tr("val.custom_title"), tr("val.custom_msg"))
+                    return
 
         prev = self._result
         combos: dict[str, str] = {}
@@ -1435,7 +1558,7 @@ class SettingsDialog(QDialog):
                 try:
                     parsed = parse_hotkey(edit.value())
                 except HotkeyError as exc:
-                    self._go_to(3, edit)
+                    self._go_to(4, edit)
                     QMessageBox.warning(self, tr("val.hk_title"), tr("val.hk_required", err=str(exc)))
                     return
                 enabled.append(parsed)
@@ -1443,7 +1566,7 @@ class SettingsDialog(QDialog):
             else:
                 combos[name] = normalize_hotkey(edit.value()) or old
         if len(set(enabled)) < len(enabled):
-            self._go_to(3, self.hk_skip)
+            self._go_to(4, self.hk_skip)
             QMessageBox.warning(self, tr("val.hk_title"), tr("val.hk_differ"))
             return
 
@@ -1453,12 +1576,12 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, tr("val.invalid_value"), tr("val.no_days"))
             return
 
-        effective_mode = "audio_only" if audio_only else (picked_modes[0] if picked_modes else "edge_glow")
         c_start_path = self.custom_start_path.text().strip()
         c_end_path = self.custom_end_path.text().strip()
-        self._result = Config(
+        self._result = replace(
+            prev,
+            **self._choice_fields(prev),
             language=self.language.currentData(),
-            first_run_done=prev.first_run_done,
             work_minutes=durations["work"],
             break_minutes=durations["brk"],
             idle_reset_minutes=durations["idle"],
@@ -1480,12 +1603,6 @@ class SettingsDialog(QDialog):
             micro_color=self.micro_color.color_name(),
             call_mutes_sound=self.call_mute.isChecked(),
             media_require_wake_lock=self.media_strict.isChecked(),
-            visual_mode=effective_mode,
-            rotate_effects_pool=join_csv(picked_modes) or prev.rotate_effects_pool,
-            rotate_edge_styles_pool=join_csv(picked_styles) or prev.rotate_edge_styles_pool,
-            rotate_colors_pool=join_csv(picked_colors) or prev.rotate_colors_pool,
-            rotate_colors_custom=join_csv(self._colors_custom),
-            overlay_color=(picked_colors[0] if picked_colors else prev.overlay_color).upper(),
             overlay_opacity=self.overlay_opacity.fraction(),
             edge_depth=self.edge_depth.int_value(),
             bar_opacity=self.bar_opacity.fraction(),
@@ -1493,28 +1610,19 @@ class SettingsDialog(QDialog):
             dim_color=self.dim_color.color_name(),
             dim_opacity=self.dim_opacity.fraction(),
             fade_ms=self.fade.value(),
-            edge_style=picked_styles[0] if picked_styles else prev.edge_style,
             dim_style=self.dim_style.currentData(),
             blink_count=self.blink_count.value(),
             show_top_bar=self.show_bar.isChecked(),
             show_countdown=self.show_counter.isChecked(),
-            hud_corner=picked_corners[0] if picked_corners else prev.hud_corner,
-            hud_corners_pool=join_csv(picked_corners) or prev.hud_corners_pool,
             show_since_break=self.show_since_break.isChecked(),
             hud_in_audio_only=self.hud_audio.isChecked(),
             countdown_clickable=self.countdown_clickable.isChecked(),
             sound_enabled=self.sound_toggle.isChecked(),
-            rotate_sounds_pool=join_csv(picked_start_sounds) or prev.rotate_sounds_pool,
-            rotate_sounds_end_pool=join_csv(picked_end_sounds) or prev.rotate_sounds_end_pool,
-            rotation_period=self.rotation_period.currentData(),
-            sound_id=picked_start_sounds[0] if picked_start_sounds else prev.sound_id,
-            sound_end_id=picked_end_sounds[0] if picked_end_sounds else prev.sound_end_id,
             custom_sound_path=c_start_path,
             custom_sound_end_path=c_end_path,
             sound_volume=self.volume.int_value(),
             exclude_from_capture=self.exclude_capture.isChecked(),
             check_updates=self.check_updates.isChecked(),
-            last_update_check=prev.last_update_check,
             hotkey_skip=combos["skip"],
             hotkey_pause=combos["pause"],
             hotkey_postpone=combos["postpone"],
@@ -1529,27 +1637,10 @@ class SettingsDialog(QDialog):
         ).validated()
         super().accept()
 
-    def set_visual_mode(self, mode: str) -> None:
-        """Keep the open dialog in sync when the effect is changed from the tray."""
-        self._loading = True
-        try:
-            if mode == "audio_only":
-                self.visuals_toggle.setChecked(False)
-            else:
-                self.visuals_toggle.setChecked(True)
-                for m, cb in self._mode_boxes.items():
-                    cb.setChecked(m == mode)
-                if mode == "edge_glow":
-                    if not self._picked_styles():
-                        saved = set(parse_csv(self._result.rotate_edge_styles_pool)) or set(EDGE_STYLES)
-                        for sname, cb in self._style_boxes.items():
-                            cb.setChecked(sname in saved)
-                else:
-                    for cb in self._style_boxes.values():
-                        cb.setChecked(False)
-        finally:
-            self._loading = False
-        self._update_visibility()
+    def set_effect_toggles(self, visuals: bool, rotate: bool) -> None:
+        """Keep the open dialog in sync when effects are switched from the tray."""
+        self.visuals_toggle.setChecked(visuals)
+        self.effect_rotate.setChecked(rotate)
 
     def set_sound_enabled(self, on: bool) -> None:
         """Keep the open dialog in sync when sound is toggled from the tray."""

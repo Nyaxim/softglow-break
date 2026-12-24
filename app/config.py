@@ -16,31 +16,42 @@ from .keys import normalize_hotkey
 
 log = logging.getLogger(__name__)
 
-CONFIG_VERSION = 1
+CONFIG_VERSION = 2
 
-VISUAL_MODES = ("edge_glow", "warm_dim", "audio_only")
 ROTATION_PERIODS = ("break", "session", "day", "week")
-BUILTIN_SOUND_IDS = ("chime", "soft_bell", "marimba", "kalimba", "glass")
+# Synthesized sounds. The calm ones (second line) are the default rotation.
+NOTIFY_SOUND_IDS = ("chime", "soft_bell", "marimba", "kalimba", "glass")
+CALM_SOUND_IDS = ("singing_bowl", "warm_pad", "wind_chimes", "harp", "ocean")
+BUILTIN_SOUND_IDS = CALM_SOUND_IDS + NOTIFY_SOUND_IDS
 SOUND_IDS = BUILTIN_SOUND_IDS + ("custom",)
 HUD_CORNERS = ("bottom_right", "bottom_left", "top_right", "top_left")
-# How the ambient effect is shown during a break.
+# How a non-animated ambient effect is shown during a break.
 AMBIENT_STYLES = ("steady", "blink_stay", "once")
-# All Edge Glow styles, grouped by character. The group order is the order shown
-# in Settings; every ticked style still has the same chance in the flat pool.
-EDGE_STYLE_GROUPS = (
+# Every break effect, grouped by character (the order shown in Settings). Each id
+# is an Edge Glow style, except "warm_dim" (full-screen tint). Every ticked effect
+# has the same chance in the rotation.
+EFFECT_GROUPS = (
     ("calm", ("steady", "blink_stay", "once", "vignette")),
     ("timer", ("perimeter", "warmup", "hourglass", "sunset")),
     ("motion", ("runner", "wave", "pendulum", "corners", "spinner", "eye_path")),
     ("rhythm", ("heartbeat", "breathing")),
     ("atmosphere", ("aurora", "sparkles", "speed_lines", "ripple")),
-    ("art", ("frost", "roots")),
+    ("art", ("frost", "fire", "roots")),
+    ("fullscreen", ("warm_dim",)),
 )
-EDGE_STYLES = tuple(s for _group, styles in EDGE_STYLE_GROUPS for s in styles)
-ROTATE_EDGE_STYLES = EDGE_STYLES
-# Break effect modes that can be part of the rotation pool. The progress bar is a
-# separate always-available HUD layer, not a mode.
-ROTATE_DEFAULT_MODES = ("edge_glow", "warm_dim")
-ROTATE_DEFAULT_COLORS = (
+EFFECTS = tuple(e for _group, ids in EFFECT_GROUPS for e in ids)
+EDGE_STYLES = tuple(e for e in EFFECTS if e != "warm_dim")
+# How noticeable each effect is. Not used yet; reserved for a future "escalation"
+# feature that picks stronger effects after skipped breaks.
+EFFECT_INTENSITY = {
+    **{e: "soft" for e in ("steady", "once", "vignette", "breathing", "eye_path", "sunset")},
+    **{e: "medium" for e in ("blink_stay", "perimeter", "hourglass", "runner", "wave", "pendulum",
+                             "corners", "spinner", "aurora", "sparkles", "speed_lines", "ripple",
+                             "frost", "roots")},
+    **{e: "strong" for e in ("warmup", "heartbeat", "fire", "warm_dim")},
+}
+DEFAULT_EFFECT = "aurora"
+DEFAULT_COLORS = (
     "#2EC4B6",  # teal
     "#4C9AFF",  # blue
     "#9B7BFF",  # violet
@@ -49,6 +60,7 @@ ROTATE_DEFAULT_COLORS = (
     "#E5616B",  # coral
     "#5FD068",  # green
 )
+MAX_EDGE_DEPTH = 30                           # % of the shorter screen side
 WARNING_PRESETS = (0, 15, 30, 60, 120)        # seconds; 0 = off
 MICRO_STYLES = ("blink", "steady")
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -114,58 +126,59 @@ class Config:
     micro_style: str = "blink"            # "blink" | "steady"
     micro_color: str = "#B48CFF"
 
-    # Visuals
-    visual_mode: str = "edge_glow"
-    overlay_color: str = "#FFB347"
+    # Visuals. Every choice below works the same way: `*_rotate` on = alternate
+    # between the ticked `*_pool` items, off = always `*_fixed`. A pool is kept when
+    # rotation is switched off, so switching it back on restores the old ticks.
+    visuals_enabled: bool = True          # off = Audio Only
+    effect_rotate: bool = True
+    effect_fixed: str = DEFAULT_EFFECT
+    effect_pool: str = ",".join(EFFECTS)
+    color_rotate: bool = True
+    color_fixed: str = "#FFB347"
+    color_pool: str = ",".join(DEFAULT_COLORS)
+    colors_custom: str = ""               # extra user-added #RRGGBB colors
+    corner_rotate: bool = True            # where the break panel appears
+    corner_fixed: str = "bottom_right"
+    corner_pool: str = ",".join(HUD_CORNERS)
+    rotation_period: str = "break"        # "break" | "session" | "day" | "week"
+
     overlay_opacity: float = 0.25
     # Depth of the edge glow in % of the shorter screen side. Deeper glow = more
-    # pixels = a little more memory while shown.
+    # pixels = more memory and repaint work while shown.
     edge_depth: int = 10
     bar_opacity: float = 0.85
     top_bar_height: int = 5
     dim_color: str = "#1A0F00"
     dim_opacity: float = 0.30
     fade_ms: int = 1200
-    # steady     = whole break, no attention cue
-    # blink_stay = N slow blinks to catch the eye, then stays lit until the break ends
-    # once       = shown for a few seconds, then disappears
-    # (Edge Glow also offers the animated styles listed in EDGE_STYLE_GROUPS.)
-    edge_style: str = "blink_stay"
-    dim_style: str = "once"           # blinking a full-screen dim is much more intrusive
+    # steady / blink_stay / once: how Warm Dim is shown (blinking a full-screen dim
+    # would be too intrusive, so "once" is the default).
+    dim_style: str = "once"
     blink_count: int = 3
 
-    # On-screen break HUD (shown for every visual mode)
-    show_top_bar: bool = True          # remaining-time bar, follows the active HUD corner edge
-    show_countdown: bool = True        # small number + skip hotkey in a corner
-    hud_corner: str = "bottom_right"
-    hud_corners_pool: str = ",".join(HUD_CORNERS)  # 1 checked = fixed, 2+ = alternate each break
+    # Break panel (time left + "+N min" / "Skip" buttons) and progress bar
+    show_top_bar: bool = True          # remaining-time bar, follows the panel's corner edge
+    show_countdown: bool = True        # the break panel in a screen corner
     hud_in_audio_only: bool = False    # Audio Only keeps the screen untouched unless enabled
-    # Multi-monitor: where the bar + countdown go ("primary", "cursor" = the screen
-    # with the mouse when the break starts, or a QScreen name), and whether the
-    # glow / dim / warning cover all screens or only that one.
+    # Multi-monitor: where the bar + panel go ("primary", "cursor" = the screen with
+    # the mouse when the break starts, or a QScreen name), and whether the effect
+    # covers all screens or only that one.
     hud_screen: str = "primary"
     effect_screens: str = "all"        # "all" | "hud"
-    # Hovering the countdown reveals "End break" / "+N min" buttons. Over fullscreen
-    # apps the cursor has to rest on it a little longer (no accidental clicks in games).
+    # Hovering the panel reveals "+N min" / "Skip". Over fullscreen apps the cursor
+    # has to rest on it a little longer (no accidental clicks in games).
     countdown_clickable: bool = True
-
-    # Unified selection pools (1 checked = always that item, 2+ checked = alternate each break)
-    rotate_effects_pool: str = ",".join(ROTATE_DEFAULT_MODES)
-    rotate_edge_styles_pool: str = ",".join(ROTATE_EDGE_STYLES)
-    rotate_colors_pool: str = ",".join(ROTATE_DEFAULT_COLORS)
-    rotate_colors_custom: str = ""     # extra user-added #RRGGBB colors
-    rotate_sounds_pool: str = ",".join(BUILTIN_SOUND_IDS)      # start sounds pool
-    rotate_sounds_end_pool: str = ",".join(BUILTIN_SOUND_IDS)  # end sounds pool
-    rotation_period: str = "break"     # "break" | "session" | "day" | "week"
     show_since_break: bool = True      # show continuous time without a completed break
 
-    # Audio
+    # Audio. Each sound is a built-in id, "file:<name>" (a WAV from the sounds
+    # folder) or "custom" (+ its own file path).
     sound_enabled: bool = True
-    # Separate sounds for the start and the end of a break. Each is a built-in id,
-    # "file:<name>" (a WAV from the sounds folder) or "custom" (+ its own file path).
-    sound_id: str = "chime"               # start (name kept for config compatibility)
+    sound_rotate: bool = True
+    sound_start_fixed: str = "singing_bowl"
+    sound_end_fixed: str = "singing_bowl"
+    sound_start_pool: str = ",".join(CALM_SOUND_IDS)
+    sound_end_pool: str = ",".join(CALM_SOUND_IDS)
     custom_sound_path: str = ""           # start
-    sound_end_id: str = "chime"
     custom_sound_end_path: str = ""
     sound_volume: int = 60                # 0–100; 100 = the loudest clean level
 
@@ -219,61 +232,51 @@ class Config:
             used.add(h)
         skip, pause, later, now = vals["skip"], vals["pause"], vals["postpone"], vals["break_now"]
         days = "".join(sorted(set(c for c in self.work_days if c in "1234567")))
-        rot_modes = [m for m in parse_csv(self.rotate_effects_pool) if m in ROTATE_DEFAULT_MODES]
-        if not rot_modes:
-            rot_modes = [self.visual_mode] if self.visual_mode in ROTATE_DEFAULT_MODES else ["edge_glow"]
-        rot_styles = [s for s in parse_csv(self.rotate_edge_styles_pool) if s in EDGE_STYLES]
-        if not rot_styles:
-            rot_styles = [self.edge_style if self.edge_style in EDGE_STYLES else d.edge_style]
-        default_colors = {c.upper() for c in ROTATE_DEFAULT_COLORS}
+        default_colors = {c.upper() for c in DEFAULT_COLORS}
         custom_colors = [
-            c.upper() for c in parse_csv(self.rotate_colors_custom)
+            c.upper() for c in parse_csv(self.colors_custom)
             if _HEX_COLOR.match(c) and c.upper() not in default_colors
         ]
-        rot_colors = [c.upper() for c in parse_csv(self.rotate_colors_pool) if _HEX_COLOR.match(c)]
-        if not rot_colors:
-            fallback_color = self.overlay_color if _HEX_COLOR.match(self.overlay_color) else d.overlay_color
-            rot_colors = [fallback_color.upper()]
-        rot_sounds = [s for s in parse_csv(self.rotate_sounds_pool) if _valid_sound(s)]
-        if not rot_sounds:
-            rot_sounds = list(BUILTIN_SOUND_IDS)
-        rot_sounds_end = [s for s in parse_csv(self.rotate_sounds_end_pool) if _valid_sound(s)]
-        if not rot_sounds_end:
-            rot_sounds_end = list(BUILTIN_SOUND_IDS)
-        corners_pool = [c for c in parse_csv(self.hud_corners_pool) if c in HUD_CORNERS]
-        if not corners_pool:
-            corners_pool = [self.hud_corner if self.hud_corner in HUD_CORNERS else d.hud_corner]
+        effect_fixed = self.effect_fixed if self.effect_fixed in EFFECTS else d.effect_fixed
+        color_fixed = self.color_fixed.upper() if _HEX_COLOR.match(self.color_fixed) else d.color_fixed
+        corner_fixed = self.corner_fixed if self.corner_fixed in HUD_CORNERS else d.corner_fixed
+        start_fixed = self.sound_start_fixed if _valid_sound(self.sound_start_fixed) else d.sound_start_fixed
+        end_fixed = self.sound_end_fixed if _valid_sound(self.sound_end_fixed) else d.sound_end_fixed
+        # An empty pool falls back to the fixed item, so rotation always has something.
+        effect_pool = [e for e in parse_csv(self.effect_pool) if e in EFFECTS] or [effect_fixed]
+        color_pool = [c.upper() for c in parse_csv(self.color_pool) if _HEX_COLOR.match(c)] or [color_fixed]
+        corner_pool = [c for c in parse_csv(self.corner_pool) if c in HUD_CORNERS] or [corner_fixed]
+        start_pool = [x for x in parse_csv(self.sound_start_pool) if _valid_sound(x)] or [start_fixed]
+        end_pool = [x for x in parse_csv(self.sound_end_pool) if _valid_sound(x)] or [end_fixed]
+        work_minutes = _clamp(self.work_minutes, 1, 480)
         return replace(
             self,
             config_version=CONFIG_VERSION,
             language=self.language if self.language in LANGUAGES else d.language,
-            work_minutes=_clamp(self.work_minutes, 1, 480),
+            work_minutes=work_minutes,
             break_minutes=_clamp(self.break_minutes, 0.25, 120),
             idle_reset_minutes=_clamp(self.idle_reset_minutes, 1, 240),
-            visual_mode=self.visual_mode if self.visual_mode in VISUAL_MODES else d.visual_mode,
-            overlay_color=self.overlay_color if _HEX_COLOR.match(self.overlay_color) else d.overlay_color,
+            effect_fixed=effect_fixed,
+            effect_pool=join_csv(effect_pool),
+            color_fixed=color_fixed,
+            color_pool=join_csv(color_pool),
+            colors_custom=join_csv(custom_colors),
+            corner_fixed=corner_fixed,
+            corner_pool=join_csv(corner_pool),
+            sound_start_fixed=start_fixed,
+            sound_end_fixed=end_fixed,
+            sound_start_pool=join_csv(start_pool),
+            sound_end_pool=join_csv(end_pool),
             overlay_opacity=_clamp(self.overlay_opacity, 0.05, 0.8),
-            edge_depth=int(_clamp(self.edge_depth, 4, 20)),
+            edge_depth=int(_clamp(self.edge_depth, 4, MAX_EDGE_DEPTH)),
             bar_opacity=_clamp(self.bar_opacity, 0.1, 1.0),
             top_bar_height=int(_clamp(self.top_bar_height, 2, 12)),
             dim_color=self.dim_color if _HEX_COLOR.match(self.dim_color) else d.dim_color,
             dim_opacity=_clamp(self.dim_opacity, 0.05, 0.8),
             fade_ms=int(_clamp(self.fade_ms, 200, 5000)),
-            edge_style=self.edge_style if self.edge_style in EDGE_STYLES else d.edge_style,
             dim_style=self.dim_style if self.dim_style in AMBIENT_STYLES else d.dim_style,
-            hud_corners_pool=join_csv(corners_pool),
-            rotate_effects_pool=join_csv(rot_modes),
-            rotate_edge_styles_pool=join_csv(rot_styles),
-            rotate_colors_custom=join_csv(custom_colors),
-            rotate_colors_pool=join_csv(rot_colors),
-            rotate_sounds_pool=join_csv(rot_sounds),
-            rotate_sounds_end_pool=join_csv(rot_sounds_end),
             rotation_period=self.rotation_period if self.rotation_period in ROTATION_PERIODS else d.rotation_period,
             blink_count=int(_clamp(self.blink_count, 2, 5)),
-            hud_corner=self.hud_corner if self.hud_corner in HUD_CORNERS else d.hud_corner,
-            # "file:<name>" = a bundled WAV; if that file is gone the player falls back.
-            sound_id=self.sound_id if _valid_sound(self.sound_id) else d.sound_id,
-            sound_end_id=self.sound_end_id if _valid_sound(self.sound_end_id) else d.sound_end_id,
             sound_volume=int(_clamp(self.sound_volume, 0, 100)),
             hotkey_skip=skip,
             hotkey_pause=pause,
@@ -281,7 +284,8 @@ class Config:
             hotkey_break_now=now,
             effect_screens=self.effect_screens if self.effect_screens in ("all", "hud") else d.effect_screens,
             hud_screen=self.hud_screen or d.hud_screen,
-            warning_seconds=int(_clamp(self.warning_seconds, 0, 300)),
+            # The warning can never be longer than half of the work interval.
+            warning_seconds=int(_clamp(self.warning_seconds, 0, min(300, work_minutes * 30))),
             warning_opacity=_clamp(self.warning_opacity, 0.05, 0.6),
             warning_depth=int(_clamp(self.warning_depth, 2, 20)),
             postpone_minutes=int(_clamp(self.postpone_minutes, 1, 120)),
@@ -300,29 +304,48 @@ def _valid_sound(sound_id: str) -> bool:
     return sound_id in SOUND_IDS or sound_id.startswith("file:")
 
 
-def active_modes(cfg: Config) -> list[str]:
-    """Visual modes enabled in the unified effect pool (empty if audio_only)."""
-    if cfg.visual_mode == "audio_only":
-        return []
-    modes = [m for m in parse_csv(cfg.rotate_effects_pool) if m in ROTATE_DEFAULT_MODES]
-    return modes or [cfg.visual_mode if cfg.visual_mode in ROTATE_DEFAULT_MODES else "edge_glow"]
+def effect_mode(effect_id: str) -> str:
+    """Overlay mode that draws an effect: "warm_dim" or "edge_glow"."""
+    return "warm_dim" if effect_id == "warm_dim" else "edge_glow"
 
 
-def active_effect_tokens(cfg: Config) -> list[str]:
-    """Flat equal-weight pool of break effects: 'edge_glow:<style>' and 'warm_dim'."""
-    modes = active_modes(cfg)
-    if not modes:
+def effect_choices(cfg: Config) -> list[str]:
+    """Effects the next break may use (empty in Audio Only)."""
+    if not cfg.visuals_enabled:
         return []
-    out: list[str] = []
-    if "edge_glow" in modes:
-        styles = [s for s in parse_csv(cfg.rotate_edge_styles_pool) if s in EDGE_STYLES]
-        if not styles:
-            fallback = cfg.edge_style if cfg.edge_style in EDGE_STYLES else "blink_stay"
-            styles = [fallback]
-        out.extend(f"edge_glow:{s}" for s in styles)
-    if "warm_dim" in modes:
-        out.append("warm_dim")
-    return out
+    if not cfg.effect_rotate:
+        return [cfg.effect_fixed]
+    return [e for e in parse_csv(cfg.effect_pool) if e in EFFECTS] or [cfg.effect_fixed]
+
+
+def color_choices(cfg: Config) -> list[str]:
+    if not cfg.color_rotate:
+        return [cfg.color_fixed]
+    return parse_csv(cfg.color_pool) or [cfg.color_fixed]
+
+
+def corner_choices(cfg: Config) -> list[str]:
+    if not cfg.corner_rotate:
+        return [cfg.corner_fixed]
+    return [c for c in parse_csv(cfg.corner_pool) if c in HUD_CORNERS] or [cfg.corner_fixed]
+
+
+def sound_list(cfg: Config, kind: str) -> list[str]:
+    """Sounds for the start / end of a break (rotation pool or the fixed one)."""
+    fixed = cfg.sound_start_fixed if kind == "start" else cfg.sound_end_fixed
+    if not cfg.sound_rotate:
+        return [fixed]
+    return parse_csv(cfg.sound_start_pool if kind == "start" else cfg.sound_end_pool) or [fixed]
+
+
+def base_color(cfg: Config) -> str:
+    """Accent color outside a break (warning brackets, previews): the fixed color,
+    or the first one of the rotation pool."""
+    return color_choices(cfg)[0]
+
+
+def base_corner(cfg: Config) -> str:
+    return corner_choices(cfg)[0]
 
 
 def active_hotkeys(cfg: Config) -> dict[str, str]:
@@ -340,7 +363,8 @@ def active_hotkeys(cfg: Config) -> dict[str, str]:
 
 
 def hud_layers(mode: str, cfg: Config) -> tuple[Optional[str], bool, bool]:
-    """Which on-screen layers a break shows for a visual mode.
+    """Which on-screen layers a break shows for an overlay mode
+    ("edge_glow" / "warm_dim", or "audio_only" when visuals are off).
 
     Returns (ambient, top_bar, countdown).
       * ambient   — "edge_glow" / "warm_dim" or None
@@ -403,23 +427,20 @@ def _coerce(value: Any, target: type) -> Any:
     raise TypeError(target)
 
 
-def _migrate(raw: dict) -> None:
-    """Upgrade older config dicts in place, one `if version < N:` step per format
-    change. Only values that were still at the old defaults should be changed —
-    deliberate user choices are kept.
+def _migrate(raw: dict) -> bool:
+    """Upgrade an older config dict in place, one `if version < N:` step per format
+    change. Returns False when there is no upgrade path: the caller then starts over
+    with factory defaults (the old file is kept as config.json.old).
 
-    0.9.x is the first public release, so the current format is version 1 and there
-    are no steps yet. Unknown keys are ignored and invalid values are fixed by
-    Config.validated(), so a plain field addition/removal needs no step.
+    Versions before 2 (0.9.0 and the early 0.9.1 test builds) are not migrated.
     """
-    version = raw.get("config_version", 1)
-    if not isinstance(version, int):
-        version = 1
+    version = raw.get("config_version")
+    if version == CONFIG_VERSION:
+        return True
     # Future steps go here, e.g.:
-    # if version < 2:
-    #     ...
-    if version < CONFIG_VERSION:
-        log.info("Config migrated v%s → v%s", version, CONFIG_VERSION)
+    # if version == 2:
+    #     ...; raw["config_version"] = version = 3
+    return False
 
 
 class ConfigStore:
@@ -444,7 +465,17 @@ class ConfigStore:
                 pass
             return Config().validated()
 
-        _migrate(raw)
+        if not _migrate(raw):
+            log.warning("config.json is from an older version (%s); starting with factory defaults",
+                        raw.get("config_version"))
+            try:
+                self.path.replace(self.path.with_suffix(".json.old"))
+            except OSError:
+                pass
+            language = raw.get("language")
+            cfg = Config(language=language if language in LANGUAGES else detect_language()).validated()
+            self.save(cfg)
+            return cfg
         defaults = Config()
         values: dict[str, Any] = {}
         for f in fields(Config):

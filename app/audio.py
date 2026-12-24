@@ -31,6 +31,7 @@ from typing import Optional
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from .config import BUILTIN_SOUND_IDS
 from .i18n import tr
 from .paths import SOUNDS_DIR, USER_SOUNDS_DIR
 
@@ -42,12 +43,12 @@ except ImportError:  # non-Windows (tests); playback becomes a no-op
 log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 44100
-SYNTH_VERSION = 3          # bump to regenerate cached files after changing presets
+SYNTH_VERSION = 4          # bump to regenerate cached files after changing presets
 VOLUME_STEP = 5            # cache granularity in percent
 MAX_VOLUME = 100           # %
 PEAK = 0.89                # -1 dBFS: as loud as possible without clipping
 FILE_PREFIX = "file:"      # sound_id of a bundled sound: "file:<name>"
-BUILTIN_IDS = ("chime", "soft_bell", "marimba", "kalimba", "glass")
+BUILTIN_IDS = BUILTIN_SOUND_IDS     # calm sounds first, then the short notification-like ones
 MAX_CUSTOM_BYTES = 8 * 1024 * 1024   # custom sounds are short cues, not music
 
 C5, E5, G5, A4, B5, C6 = 523.25, 659.25, 783.99, 440.0, 987.77, 1046.50
@@ -157,6 +158,144 @@ def synthesize(preset: Preset, kind: str, gain: float) -> bytes:
     return array.array("h", (int(v * scale) for v in buf)).tobytes()
 
 
+# --------------------------------------------------------------------------- #
+# Calm sounds: longer, softer cues that feel like a pause, not a notification
+# --------------------------------------------------------------------------- #
+A3, D4, E4, G4, B4, C4, F4 = 220.0, 293.66, 329.63, 392.0, 493.88, 261.63, 349.23
+
+
+def _add_tone(buf: list[float], onset: float, freq: float, partials, attack: float, gain: float = 1.0) -> None:
+    """Add a struck/plucked tone. partials = ((ratio, amp, tau, detune_hz), ...)."""
+    first = int(onset * SAMPLE_RATE)
+    n = len(buf)
+    two_pi = 2.0 * math.pi
+    for ratio, amp, tau, detune in partials:
+        f = freq * ratio
+        k = math.exp(-1.0 / (tau * SAMPLE_RATE))          # per-sample decay
+        last = min(n, first + int(tau * 7.0 * SAMPLE_RATE))
+        env = amp * gain
+        w1, w2 = two_pi * f / SAMPLE_RATE, two_pi * (f + detune) / SAMPLE_RATE
+        att_n = max(1, int(attack * SAMPLE_RATE))
+        for j, i in enumerate(range(first, last)):
+            s = math.sin(w1 * j)
+            if detune:
+                s = 0.5 * (s + math.sin(w2 * j))          # slow beating, like a real bowl
+            buf[i] += env * s * (j / att_n if j < att_n else 1.0)
+            env *= k
+
+
+def _synth_singing_bowl(kind: str) -> list[float]:
+    # Inharmonic bowl partials with a slow "wah" from detuned pairs.
+    buf = [0.0] * int(SAMPLE_RATE * 4.2)
+    bowl = ((1.0, 1.0, 1.6, 0.9), (2.71, 0.45, 1.1, 1.7), (5.12, 0.16, 0.6, 2.3), (8.3, 0.05, 0.3, 0.0))
+    if kind == "start":
+        _add_tone(buf, 0.0, D4, bowl, 0.006)
+        _add_tone(buf, 0.55, A3 * 2.0, bowl, 0.006, 0.35)
+    else:
+        _add_tone(buf, 0.0, A3 * 2.0, bowl, 0.006, 0.45)
+        _add_tone(buf, 0.35, D4, bowl, 0.006)
+    return buf
+
+
+def _synth_warm_pad(kind: str) -> list[float]:
+    # A slow chord swell: major 7th to open the break, a softer minor 7th to end it.
+    dur = 3.4
+    n = int(SAMPLE_RATE * dur)
+    buf = [0.0] * n
+    chord = (C4, E4, G4, B4) if kind == "start" else (A3, C4, E4, G4)
+    two_pi = 2.0 * math.pi
+    harmonics = ((1.0, 1.0), (2.0, 0.32), (3.0, 0.12), (4.0, 0.05))
+    for note_i, f0 in enumerate(chord):
+        for ratio, amp in harmonics:
+            for det in (-0.6, 0.6):                     # gentle chorus
+                w = two_pi * (f0 * ratio + det * ratio) / SAMPLE_RATE
+                ph = note_i * 1.3 + ratio
+                for i in range(n):
+                    buf[i] += amp * 0.5 * math.sin(w * i + ph)
+    attack, release_at = 0.9, 1.9
+    for i in range(n):
+        t = i / SAMPLE_RATE
+        if t < attack:
+            e = math.sin(0.5 * math.pi * t / attack) ** 2
+        elif t < release_at:
+            e = 1.0
+        else:
+            e = math.cos(0.5 * math.pi * min(1.0, (t - release_at) / (dur - release_at))) ** 2
+        buf[i] *= e
+    return buf
+
+
+def _synth_wind_chimes(kind: str) -> list[float]:
+    # A few tubes of a pentatonic chime touched by the wind.
+    import random as _random
+    rng = _random.Random(17 if kind == "start" else 29)
+    buf = [0.0] * int(SAMPLE_RATE * 3.6)
+    scale = (1046.5, 1174.66, 1318.51, 1567.98, 1760.0, 2093.0)
+    order = list(range(len(scale)))
+    order = order if kind == "start" else order[::-1]
+    tube = ((1.0, 1.0, 1.1, 0.0), (2.76, 0.35, 0.5, 0.0), (5.4, 0.12, 0.2, 0.0))
+    t = 0.0
+    for idx in order + [order[2], order[4]]:
+        _add_tone(buf, t, scale[idx], tube, 0.002, rng.uniform(0.45, 1.0))
+        t += rng.uniform(0.12, 0.30)
+    return buf
+
+
+def _synth_harp(kind: str) -> list[float]:
+    # A gentle plucked arpeggio, up to start the break and down to end it.
+    buf = [0.0] * int(SAMPLE_RATE * 3.0)
+    notes = (C4, E4, G4, C4 * 2.0, E4 * 2.0)
+    notes = notes if kind == "start" else notes[::-1]
+    string = ((1.0, 1.0, 1.3, 0.0), (2.0, 0.40, 0.7, 0.0), (3.0, 0.18, 0.4, 0.0), (4.0, 0.08, 0.22, 0.0))
+    for i, f in enumerate(notes):
+        _add_tone(buf, i * 0.11, f, string, 0.004, 1.0 - 0.08 * i)
+    return buf
+
+
+def _synth_ocean(kind: str) -> list[float]:
+    # One soft wave: filtered noise that swells in (start) or rolls back out (end).
+    import random as _random
+    rng = _random.Random(7)
+    dur = 3.8
+    n = int(SAMPLE_RATE * dur)
+    buf = [0.0] * n
+    lp1 = lp2 = 0.0
+    for i in range(n):
+        t = i / dur / SAMPLE_RATE                       # 0..1
+        x = t if kind == "start" else 1.0 - t
+        swell = math.sin(math.pi * min(1.0, x / 0.75)) ** 2 if x < 0.75 else 0.0
+        tail = 0.25 * math.sin(math.pi * min(1.0, max(0.0, (x - 0.55) / 0.45)))   # foam
+        env = max(swell, tail)
+        cutoff = 0.015 + 0.06 * env                     # brighter at the crest
+        noise = rng.uniform(-1.0, 1.0)
+        lp1 += cutoff * (noise - lp1)
+        lp2 += cutoff * (lp1 - lp2)
+        buf[i] = lp2 * env
+    return buf
+
+
+CALM_SYNTHS = {
+    "singing_bowl": _synth_singing_bowl,
+    "warm_pad": _synth_warm_pad,
+    "wind_chimes": _synth_wind_chimes,
+    "harp": _synth_harp,
+    "ocean": _synth_ocean,
+}
+
+
+def render_builtin(sound_id: str, kind: str, gain: float) -> bytes:
+    """16-bit mono PCM of a built-in sound, peak-normalized to -1 dBFS × gain."""
+    if sound_id in CALM_SYNTHS:
+        buf = CALM_SYNTHS[sound_id](kind)
+        fade_n = int(0.08 * SAMPLE_RATE)
+        for k in range(fade_n):
+            buf[len(buf) - 1 - k] *= k / fade_n
+        peak = max(abs(v) for v in buf) or 1.0
+        scale = PEAK * gain * 32767.0 / peak
+        return array.array("h", (int(v * scale) for v in buf)).tobytes()
+    return synthesize(PRESETS.get(sound_id, PRESETS["chime"]), kind, gain)
+
+
 def pcm_peak(frames: bytes, sampwidth: int) -> float:
     """Peak level 0..1 of little-endian PCM (8-bit unsigned, 16/24/32-bit signed)."""
     if sampwidth == 1:
@@ -249,10 +388,10 @@ class ChimePlayer(QObject):
                 if path is not None:
                     return path
             sound_id = "chime"
-        preset_id = sound_id if sound_id in PRESETS else "chime"
+        preset_id = sound_id if sound_id in BUILTIN_IDS else "chime"
         path = self._dir / f"{preset_id}_{kind}_{vol}_v{SYNTH_VERSION}.wav"
         if not path.exists():
-            self._write(path, 1, 2, SAMPLE_RATE, synthesize(PRESETS[preset_id], kind, volume_gain(vol)))
+            self._write(path, 1, 2, SAMPLE_RATE, render_builtin(preset_id, kind, volume_gain(vol)))
         return path
 
     def _custom(self, custom_path: str, vol: int) -> Optional[Path]:

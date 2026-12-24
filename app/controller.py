@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIcon
 
 from . import __version__, autostart, i18n, win32
 from .activity import ActivityMonitor
-from .config import Config, ConfigStore, active_hotkeys
+from .config import Config, ConfigStore, active_hotkeys, effect_choices
 from .effects import EffectController
 from .hotkeys import HotkeyManager
 from .i18n import tr
@@ -87,7 +87,8 @@ class SoftglowBreakApp(QObject):
         self.tray.pause_requested.connect(self.engine.pause)
         self.tray.resume_requested.connect(self.engine.resume)
         self.tray.test_requested.connect(self._test_break)
-        self.tray.mode_selected.connect(self._set_mode)
+        self.tray.visuals_toggle_requested.connect(self._set_visuals)
+        self.tray.effect_rotate_requested.connect(self._set_effect_rotate)
         self.tray.sound_toggle_requested.connect(self._toggle_sound)
         self.tray.update_requested.connect(self._install_update)
         self.tray.settings_requested.connect(self._open_settings)
@@ -123,10 +124,10 @@ class SoftglowBreakApp(QObject):
         self.engine.start()
         c = self.config
         log.info(
-            "Ready: mode=%s effects=[%s] work=%gm break=%gm idle=%gm warn=%ds micro=%s "
+            "Ready: visuals=%s rotate=%s effects=[%s] work=%gm break=%gm idle=%gm warn=%ds micro=%s "
             "call_keep=%s call_mute=%s hud_screen=%s effect_screens=%s exclude=%s "
             "sound=%s lang=%s screens=[%s]",
-            c.visual_mode, c.rotate_effects_pool, c.work_minutes, c.break_minutes, c.idle_reset_minutes,
+            c.visuals_enabled, c.effect_rotate, ",".join(effect_choices(c)), c.work_minutes, c.break_minutes, c.idle_reset_minutes,
             c.warning_seconds, c.micro_enabled, c.call_keeps_timer, c.call_mutes_sound,
             c.hud_screen, c.effect_screens, c.exclude_from_capture,
             c.sound_enabled, c.language, describe_screens(),
@@ -206,17 +207,19 @@ class SoftglowBreakApp(QObject):
             return
         self.effects.start_break(TEST_BREAK_SECONDS, test=True)
 
-    def _set_mode(self, mode: str) -> None:
-        if mode == "audio_only":
-            if self.config.visual_mode != "audio_only":
-                self._apply_config(replace(self.config, visual_mode="audio_only"))
-                if self._settings is not None:
-                    self._settings.set_visual_mode("audio_only")
-            return
-        if mode != self.config.visual_mode or self.config.rotate_effects_pool != mode:
-            self._apply_config(replace(self.config, visual_mode=mode, rotate_effects_pool=mode))
-            if self._settings is not None:
-                self._settings.set_visual_mode(mode)
+    def _set_visuals(self, on: bool) -> None:
+        if on != self.config.visuals_enabled:
+            self._apply_config(replace(self.config, visuals_enabled=on))
+        self._sync_settings_effects()
+
+    def _set_effect_rotate(self, on: bool) -> None:
+        if on != self.config.effect_rotate:
+            self._apply_config(replace(self.config, effect_rotate=on))
+        self._sync_settings_effects()
+
+    def _sync_settings_effects(self) -> None:
+        if self._settings is not None:
+            self._settings.set_effect_toggles(self.config.visuals_enabled, self.config.effect_rotate)
 
     def _maybe_check_updates(self) -> None:
         if self._shut_down or not self.config.check_updates:
@@ -310,7 +313,7 @@ class SoftglowBreakApp(QObject):
             self.tray.retranslate()
         self.engine.config_changed()
         self.effects.on_config_changed()
-        self.tray.set_mode(new.visual_mode)
+        self.tray.set_effects(new)
         self.tray.set_sound(new.sound_enabled)
         if self._started and active_hotkeys(old) != active_hotkeys(new):
             self._register_hotkeys()
@@ -328,8 +331,8 @@ class SoftglowBreakApp(QObject):
         dlg = FirstRunDialog(
             self.config,
             True,  # autostart switch is active by default on the welcome screen
-            preview_effect=lambda mode, style, color, cfg=None: self.effects.preview_effect(
-                mode, style, color, cfg=cfg),
+            preview_effect=lambda effect, color, cfg=None: self.effects.preview_effect(
+                effect, color, cfg=cfg),
         )
         dlg.finished.connect(self._on_first_run_finished)
         self._first_run = dlg
@@ -385,8 +388,8 @@ class SoftglowBreakApp(QObject):
             self._settings_autostart,
             lambda sid, path, vol, kind: self.effects.preview_sound(kind, sid, path, vol),
             self._on_hotkey_recording,
-            preview_effect=lambda mode, style, color, cfg=None: self.effects.preview_effect(
-                mode, style, color, cfg=cfg),
+            preview_effect=lambda effect, color, cfg=None: self.effects.preview_effect(
+                effect, color, cfg=cfg),
             preview_warning=lambda cfg=None: self.effects.preview_warning(cfg=cfg),
             on_check_updates=self._check_updates_manual,
             on_install_update=self._install_update,

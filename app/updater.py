@@ -1,8 +1,13 @@
 """Lightweight GitHub Releases update checker and downloader (stdlib + PyQt6 only).
 
 Checks at most once per day (when enabled) via the public GitHub Releases API,
-verifies HTTPS origin and SHA-256 digest when provided, and hands off installation
+verifies the HTTPS origin and the SHA-256 digest, and hands off installation
 to the signed/unsigned Inno Setup installer with `/VERYSILENT /AUTORESTART`.
+
+Fail-closed: an installer is only ever started after its SHA-256 matched the one
+published with the release (the asset "digest" GitHub shows for every upload, or a
+checksums.txt / sha256sums.txt asset). No published hash = no automatic install;
+the user can still download the release manually.
 """
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ import threading
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from . import __version__
+from .i18n import tr
 
 log = logging.getLogger(__name__)
 
@@ -189,7 +195,11 @@ class UpdateChecker(QObject):
         if self._downloading or not info.installer_url:
             return
         if not _is_safe_github_url(info.installer_url):
-            self.download_failed.emit("Invalid update URL.")
+            self.download_failed.emit(tr("upd.bad_url"))
+            return
+        if not re.fullmatch(r"[0-9a-f]{64}", (info.sha256 or "").lower()):
+            log.error("Update %s has no published SHA-256 — automatic install refused", info.version)
+            self.download_failed.emit(tr("upd.no_hash"))
             return
         self._downloading = True
         threading.Thread(target=self._download_worker, args=(info,), daemon=True).start()
@@ -257,10 +267,10 @@ class UpdateChecker(QObject):
                                 last_pct = pct
                                 self.download_progress.emit(pct)
             digest = hasher.hexdigest().lower()
-            if info.sha256 and digest != info.sha256.lower():
+            if digest != info.sha256.lower():
                 tmp.unlink(missing_ok=True)
                 log.error("Update SHA-256 mismatch: expected %s, got %s", info.sha256, digest)
-                self.download_failed.emit("SHA-256 mismatch")
+                self.download_failed.emit(tr("upd.hash_mismatch"))
                 return
             tmp.replace(final)
             self.download_progress.emit(100)
