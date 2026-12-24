@@ -66,6 +66,9 @@ if exist "sounds\*.wav" set "SOUNDS_ARG=/DHasSounds=1"
 "%ISCC%" /DAppVersion=%APPVER% %SOUNDS_ARG% installer.iss
 if errorlevel 1 exit /b 1
 echo [+] Installer: installer\
+rem Checksums for the release page: the in-app updater installs nothing it cannot verify.
+powershell -NoProfile -Command "Get-ChildItem installer\*.exe | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } | Set-Content -Encoding ascii installer\sha256sums.txt"
+echo [+] Checksums: installer\sha256sums.txt (upload it to the release together with the installer)
 goto done
 
 :no_inno

@@ -23,6 +23,7 @@ small HUD stays above a game.
 """
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 import random
@@ -37,7 +38,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QWidget
 
 from . import win32
-from .config import Config
+from .config import Config, base_color, base_corner
 from .i18n import format_elapsed_short, tr
 from .glow import GlowCache, gradient_stops, render_strip
 from .icons import draw_skip
@@ -45,12 +46,10 @@ from .icons import draw_skip
 log = logging.getLogger(__name__)
 
 EDGE_BREATH_S = 6.0
-BAR_BREATH_S = 2.4
 # Repaint rates once fully faded in. Fullscreen layered windows are re-uploaded on
-# every repaint (UpdateLayeredWindow), so slow "breathing" runs at 24 FPS and a
+# every repaint (UpdateLayeredWindow), so edge animations run at 24 FPS and a
 # static layer needs no repaint at all. Fades always run at ~60 FPS.
 EDGE_FPS = 24
-BAR_BREATH_FPS = 24
 BAR_STATIC_FPS = 4
 COUNTDOWN_MARGIN = 16          # logical px from the screen/work-area edge
 COUNTDOWN_NUMBER_PX = 22
@@ -108,7 +107,18 @@ CONTINUOUS_EDGE_STYLES = (
     "perimeter", "runner", "wave", "pendulum",
     "corners", "aurora", "heartbeat", "warmup",
     "speed_lines", "sparkles", "spinner",
+    "hourglass", "sunset", "eye_path", "breathing", "ripple",
+    "frost", "fire", "roots",
 )
+# Styles that shape the glow with a global alpha mask (see _build_spatial_mask).
+MASK_EDGE_STYLES = (
+    "perimeter", "runner", "wave", "pendulum", "corners", "spinner",
+    "hourglass", "sunset", "eye_path", "ripple",
+)
+VIGNETTE_COLOR = "#000000"
+BREATH_PHASE_S = 4.0           # box breathing: inhale, hold, exhale, hold — 4 s each
+EYE_MOVE_S = 2.6               # eye dot: travel time between two corners
+EYE_DWELL_S = 1.4              # …and rest time in each corner
 
 # Deterministic specs generated once so the 4 edge strips always agree across seams
 # with zero per-frame allocations.
@@ -220,6 +230,283 @@ def strip_geometry(part: str, x: int, y: int, w: int, h: int, t: int) -> tuple[i
         "left": (x, y + t, t, max(1, h - 2 * t)),
         "right": (x + w - t, y + t, t, max(1, h - 2 * t)),
     }[part]
+
+
+# --------------------------------------------------------------------------- #
+# Artistic growth styles (frost, roots) and fire
+# --------------------------------------------------------------------------- #
+# Generated once per break in full-monitor logical coordinates, so the four edge
+# strips agree across seams. Each segment has a normalized "birth" time 0..1; the
+# windows draw newly born segments into a cached image (incremental, cheap).
+ART_STYLES = ("frost", "roots")
+FINALE_S = 1.8                 # "well done" ending after a break that ran to its end
+ART_GROW_SHARE = 0.75          # growth finishes at 75% of the break (then it holds)
+_ART_CACHE: dict = {}
+_ART_CACHE_MAX = 8
+
+
+def art_growth(prog: float) -> float:
+    """Share of the structure that is visible at break progress `prog`."""
+    x = max(0.0, min(1.0, prog / ART_GROW_SHARE))
+    return x ** 0.9   # nearly linear: the structure visibly keeps growing
+
+
+def _perimeter_point(u: float, sw: float, sh: float) -> tuple[float, float, float, float]:
+    """Point on the screen border at perimeter fraction u (clockwise from the
+    top-left corner) and the inward unit normal of that edge."""
+    d = (u % 1.0) * 2.0 * (sw + sh)
+    if d < sw:
+        return d, 0.0, 0.0, 1.0
+    if d < sw + sh:
+        return sw, d - sw, -1.0, 0.0
+    if d < 2.0 * sw + sh:
+        return sw - (d - sw - sh), sh, 0.0, -1.0
+    return 0.0, sh - (d - 2.0 * sw - sh), 1.0, 0.0
+
+
+def _edge_distance(x: float, y: float, sw: float, sh: float) -> float:
+    return min(x, y, sw - x, sh - y)
+
+
+def _corner_closeness(x: float, y: float, sw: float, sh: float, reach: float) -> float:
+    """1 in a screen corner, falling to 0 at `reach` px from the nearest corner."""
+    d = min(math.hypot(x - cx, y - cy) for cx in (0.0, sw) for cy in (0.0, sh))
+    return max(0.0, 1.0 - d / max(1.0, reach))
+
+
+def _grow_frost(out: list, rng: random.Random, x: float, y: float, ang: float, length: float,
+                width: float, t0: float, level: int, sw: float, sh: float, depth: float) -> None:
+    """One ice needle with side needles at ±60° (hexagonal crystal habit)."""
+    step = max(3.0, depth / 14.0)
+    n = max(2, int(length / step))
+    walked = 0.0
+    for i in range(n):
+        a = ang + rng.uniform(-0.07, 0.07)
+        nx, ny = x + math.cos(a) * step, y + math.sin(a) * step
+        if not (0.0 <= nx <= sw and 0.0 <= ny <= sh) or _edge_distance(nx, ny, sw, sh) > depth * 0.96:
+            break
+        k = i / n
+        w = max(0.5, width * (1.0 - 0.65 * k))
+        out.append((t0 + walked, x, y, nx, ny, w))
+        walked += step
+        x, y = nx, ny
+        if level < 2 and i >= 1 and rng.random() < (0.55 if level == 0 else 0.35):
+            side = rng.choice((-1.0, 1.0))
+            sub_len = (length - walked) * rng.uniform(0.30, 0.55)
+            if sub_len > step * 1.5:
+                _grow_frost(out, rng, x, y, ang + side * (math.pi / 3.0 + rng.uniform(-0.12, 0.12)),
+                            sub_len, w * 0.75, t0 + walked, level + 1, sw, sh, depth)
+    # Small six-armed crystal at the tip of main needles.
+    if level == 0 and rng.random() < 0.6:
+        r = max(2.0, width * 2.6)
+        for j in range(3):
+            a = ang + j * math.pi / 3.0
+            dx, dy = math.cos(a) * r, math.sin(a) * r
+            out.append((t0 + walked, x - dx, y - dy, x + dx, y + dy, max(0.5, width * 0.45)))
+
+
+def _frame_xy(edge: str, along: float, inward: float, sw: float, sh: float) -> tuple[float, float]:
+    if edge == "top":
+        return along, inward
+    if edge == "bottom":
+        return along, sh - inward
+    if edge == "left":
+        return inward, along
+    return sw - inward, along
+
+
+def _grow_frame_root(out: list, tips: list, rng: random.Random, edge: str, length: float,
+                     sw: float, sh: float, depth: float, scale: float, *, forward: bool, t0: float) -> None:
+    """One long root running along an edge, weaving in and out of the band next to it."""
+    step = max(3.0, depth / 24.0)
+    start, end = -0.05 * length, 1.05 * length
+    n = int((end - start) / step)
+    centre = depth * rng.uniform(0.14, 0.42)
+    amp = depth * rng.uniform(0.14, 0.28)
+    wave = depth * rng.uniform(2.2, 4.2)
+    wave2 = wave * rng.uniform(0.33, 0.5)
+    ph, ph2 = rng.uniform(0.0, 2.0 * math.pi), rng.uniform(0.0, 2.0 * math.pi)
+    width = (rng.uniform(7.0, 10.0) if rng.random() < 0.4 else rng.uniform(3.5, 6.0)) * scale
+
+    def inward_at(a: float) -> float:
+        v = centre + amp * math.sin(2.0 * math.pi * a / wave + ph) + 0.35 * amp * math.sin(2.0 * math.pi * a / wave2 + ph2)
+        return max(2.0, min(depth * 0.85, v))
+
+    prev = None
+    for i in range(n + 1):
+        k = i / n
+        a = start + (k if forward else 1.0 - k) * (end - start)
+        x, y = _frame_xy(edge, a, inward_at(a), sw, sh)
+        if prev is not None:
+            # Thick along the middle of the edge, thinner where it runs past the corners.
+            w = max(0.8, width * (0.45 + 0.55 * math.sin(math.pi * k) ** 0.6))
+            out.append((t0 + i * step, prev[0], prev[1], x, y, w))
+            # Short twigs towards the centre (and the odd one towards the edge).
+            if 0.06 < k < 0.94 and rng.random() < 0.02:
+                _grow_twig(out, tips, rng, edge, a, inward_at(a), sw, sh, depth, w, t0 + i * step,
+                           towards_centre=rng.random() < 0.8)
+        prev = (x, y)
+
+
+def _grow_twig(out: list, tips: list, rng: random.Random, edge: str, a: float, n0: float,
+               sw: float, sh: float, depth: float, width: float, t0: float, *, towards_centre: bool) -> None:
+    """A short, slightly bent branch leaving a frame root; its end can blossom."""
+    sign = 1.0 if towards_centre else -1.0
+    length = depth * rng.uniform(0.15, 0.38) * (1.0 if towards_centre else 0.4)
+    slant = rng.uniform(-0.9, 0.9)               # lean along the edge
+    bend = rng.uniform(-0.04, 0.04)
+    steps = max(3, int(length / max(2.5, depth / 30.0)))
+    seg = length / steps
+    along, inward = a, n0
+    ang = slant
+    px, py = _frame_xy(edge, along, inward, sw, sh)
+    for i in range(steps):
+        ang += bend + rng.gauss(0.0, 0.05)
+        along += math.sin(ang) * seg
+        inward = max(0.0, min(depth * 0.95, inward + sign * math.cos(ang) * seg))
+        x, y = _frame_xy(edge, along, inward, sw, sh)
+        w = max(0.6, width * 0.45 * (1.0 - i / steps))
+        out.append((t0 + i * seg, px, py, x, y, w))
+        px, py = x, y
+    if towards_centre and rng.random() < 0.7:
+        tips.append((t0 + length, px, py, rng.uniform(3.2, 5.5), rng.uniform(0.0, 0.35), rng.uniform(0.0, 72.0)))
+
+
+def _art_build(style: str, sw: float, sh: float, depth: float, seed: int) -> tuple[list, list]:
+    rng = random.Random(f"{style}:{seed}")
+    out: list[tuple] = []
+    tips: list[tuple] = []
+    perim = 2.0 * (sw + sh)
+    if style == "frost":
+        # Like frost on a window: dense, long feathers in the corners, sparse short
+        # needles along the middle of the edges. Corner feathers lean diagonally.
+        reach = min(sw, sh) * 0.45
+        spacing = max(17.0, depth * 0.28)
+        count = max(8, int(perim / spacing))
+        for i in range(count):
+            u = (i + rng.uniform(-0.4, 0.4)) / count
+            bx, by, nx, ny = _perimeter_point(u, sw, sh)
+            c = _corner_closeness(bx, by, sw, sh, reach)
+            if rng.random() > 0.25 + 0.75 * c:
+                continue
+            normal = math.atan2(ny, nx)
+            diag = math.atan2(sh / 2.0 - by, sw / 2.0 - bx)      # towards the centre
+            ang = normal + (math.atan2(math.sin(diag - normal), math.cos(diag - normal)) * 0.6 * c)
+            ang += rng.uniform(-0.35, 0.35)
+            length = depth * (0.28 + 0.70 * c) * rng.uniform(0.75, 1.05)
+            _grow_frost(out, rng, bx, by, ang, length, rng.uniform(1.0, 1.6) * (0.8 + 0.4 * c),
+                        rng.uniform(0.0, depth * 0.35), 0, sw, sh, depth)
+    else:
+        # A frame of roots woven along the edges (like a carved root frame): on each
+        # edge several long roots run side by side, wandering in and out so they
+        # cross one another again and again; short twigs branch off towards the
+        # centre. Every root reaches a little past the corners, so the edges
+        # interlock there too. Roots grow from one corner along their edge.
+        scale = max(0.7, min(1.6, depth / 110.0))
+        for edge, length in (("top", sw), ("bottom", sw), ("left", sh), ("right", sh)):
+            for r in range(3):
+                _grow_frame_root(out, tips, rng, edge, length, sw, sh, depth, scale,
+                                 forward=(r % 2 == 0), t0=rng.uniform(0.0, 0.25) * length)
+    top = max((seg[0] for seg in out), default=1.0) or 1.0
+    out = sorted(((seg[0] / top,) + seg[1:] for seg in out), key=lambda seg: seg[0])
+    tips = [(tip[0] / top,) + tip[1:] for tip in tips]
+    return out, tips
+
+
+def _art_cached(style: str, sw: float, sh: float, depth: float, seed: int) -> tuple[list, list]:
+    key = (style, round(sw), round(sh), round(depth), seed)
+    cached = _ART_CACHE.get(key)
+    if cached is None:
+        if len(_ART_CACHE) >= _ART_CACHE_MAX:
+            _ART_CACHE.clear()
+        cached = _ART_CACHE[key] = _art_build(style, sw, sh, depth, seed)
+    return cached
+
+
+def art_segments(style: str, sw: float, sh: float, depth: float, seed: int) -> list[tuple]:
+    """[(birth 0..1, x1, y1, x2, y2, width)] sorted by birth, full-monitor logical px."""
+    return _art_cached(style, sw, sh, depth, seed)[0]
+
+
+def art_tips(style: str, sw: float, sh: float, depth: float, seed: int) -> list[tuple]:
+    """Root tips that blossom in the finale: (birth, x, y, size, delay, rotation)."""
+    return _art_cached(style, sw, sh, depth, seed)[1]
+
+
+def art_colors(style: str, accent: QColor) -> tuple[QColor, QColor]:
+    """(halo, core) colors of a growth style."""
+    if style == "frost":
+        return _blend_qcolor(accent, QColor("#CFEAFF"), 0.55), _blend_qcolor(accent, QColor("#F4FBFF"), 0.85)
+    # Roots: a dark bark outline and a lighter wood core in the accent color.
+    return _blend_qcolor(accent, QColor("#1A0E05"), 0.62), _blend_qcolor(accent, QColor("#FFF3DC"), 0.15)
+
+
+# --------------------------------------------------------------------------- #
+# Fire
+# --------------------------------------------------------------------------- #
+FIRE_GLOW = "#FF5A14"
+FIRE_SIDE_REACH = 0.6          # flames climb the side edges up to 60% of the screen height
+
+
+def _make_fire_specs() -> tuple[tuple, tuple, tuple]:
+    rng = random.Random(4711)
+    bottom = tuple(((i + rng.uniform(-0.3, 0.3)) / 70.0, rng.uniform(0.55, 1.0), rng.uniform(0.8, 1.6),
+                    rng.uniform(0.0, 2.0 * math.pi)) for i in range(70))
+    side = tuple(((i + rng.uniform(-0.3, 0.3)) / 16.0 * FIRE_SIDE_REACH, rng.uniform(0.5, 1.0),
+                  rng.uniform(0.8, 1.6), rng.uniform(0.0, 2.0 * math.pi)) for i in range(16))
+    embers = tuple((rng.random(), rng.uniform(0.25, 0.55), rng.random(), rng.uniform(1.0, 2.4),
+                    rng.uniform(-1.0, 1.0)) for _ in range(46))
+    return bottom, side, embers
+
+
+_FIRE_BOTTOM, _FIRE_SIDE, _FIRE_EMBERS = _make_fire_specs()
+
+
+FIRE_STOPS = ((0.0, "#FFB84D", 0.62), (0.3, "#FF8A2A", 0.55), (0.65, "#FF5A14", 0.30), (1.0, "#B4140A", 0.0))
+FIRE_CORE_STOPS = ((0.0, "#FFE9B8", 0.45), (0.5, "#FFD27A", 0.30), (1.0, "#FFB347", 0.0))
+
+
+# How much faster time runs during the finale (seconds gained ≈ value × k²):
+# moving effects accelerate in their own direction instead of fighting a new motion.
+FINALE_TIME_WARP = {
+    "runner": 9.0, "spinner": 6.0, "eye_path": 12.0, "wave": 3.0, "ripple": 5.0,
+    "pendulum": 4.0, "corners": 3.0, "aurora": 18.0, "speed_lines": 5.0, "sparkles": 2.0,
+}
+# Extra brightness at the height of each finale.
+FINALE_SWELL = {"steady": 0.7, "once": 0.7, "blink_stay": 0.5, "heartbeat": 0.6, "breathing": 0.4,
+                "warmup": 0.8, "aurora": 0.6, "speed_lines": 0.4, "sparkles": 0.3, "roots": 0.2}
+
+
+def finale_envelope(k: float, start: float = 1.0) -> float:
+    """Ambient level during the finale: brightens to full, holds, then fades out."""
+    rise = start + (1.0 - start) * _smoothstep(k / 0.15)
+    return rise * (1.0 - _smoothstep((k - 0.6) / 0.4))
+
+
+def _flame_path(bx: float, by: float, dx: float, dy: float, w: float, h: float,
+                sway: float, lean: tuple[float, float]) -> tuple[QPainterPath, QPointF]:
+    """A flame tongue standing on (bx, by), pointing along (dx, dy)."""
+    px, py = -dy, dx
+    lx, ly = lean
+    tx, ty = bx + dx * h + px * sway + lx * h, by + dy * h + py * sway + ly * h
+    mx, my = bx + dx * h * 0.42 + px * sway * 0.35 + lx * h * 0.4, by + dy * h * 0.42 + py * sway * 0.35 + ly * h * 0.4
+    hw = w / 2.0
+    path = QPainterPath()
+    path.moveTo(bx - px * hw, by - py * hw)
+    # A full, rounded body that narrows into a soft tip (a tongue, not a spike).
+    ux, uy = mx + dx * h * 0.26, my + dy * h * 0.26          # upper body, between middle and tip
+    path.cubicTo(QPointF(bx - px * hw * 1.3 + dx * h * 0.22, by - py * hw * 1.3 + dy * h * 0.22),
+                 QPointF(ux - px * hw * 0.6, uy - py * hw * 0.6), QPointF(tx, ty))
+    path.cubicTo(QPointF(ux + px * hw * 0.6, uy + py * hw * 0.6),
+                 QPointF(bx + px * hw * 1.3 + dx * h * 0.22, by + py * hw * 1.3 + dy * h * 0.22),
+                 QPointF(bx + px * hw, by + py * hw))
+    path.closeSubpath()
+    return path, QPointF(tx, ty)
+
+
+def fire_height(prog: float) -> float:
+    """Flame height over the break: lights up quickly, then slowly burns down."""
+    return _smoothstep(prog / 0.1) * (1.0 - 0.4 * _smoothstep((prog - 0.1) / 0.9))
 
 
 # --------------------------------------------------------------------------- #
@@ -415,6 +702,14 @@ class AmbientWindow(_OverlayBase):
         self._part = part
         self._base_fps = EDGE_FPS if mode == "edge_glow" else 0
         self._glow = GlowCache(glow_qimage)
+        # Frost / roots: segments of this strip, and the image they are drawn into.
+        self._art_key: object = None
+        self._art_segs: list[tuple] = []
+        self._art_births: list[float] = []
+        self._art_img: Optional[QImage] = None
+        self._art_drawn = 0
+        # Vignette finale: an accent-colored glow (the vignette glow itself is black).
+        self._fx_glow = GlowCache(glow_qimage)
 
     @property
     def steady_fps(self) -> int:  # type: ignore[override]
@@ -453,37 +748,59 @@ class AmbientWindow(_OverlayBase):
                 # Pure alpha composition in DWM: no gamma ramps / color profiles
                 # touched, so HDR and Night Light keep working.
                 p.fillRect(self.rect(), _with_alpha(QColor(cfg.dim_color), cfg.dim_opacity * intensity))
+                fk = m.finale_k()
+                if fk is not None:
+                    # "Sunrise": a warm light rises from the bottom while the dim lifts.
+                    h = float(self.height())
+                    grad = QLinearGradient(0.0, h, 0.0, h * 0.35)
+                    grad.setColorAt(0.0, _with_alpha(QColor("#FFC27A"), 0.28 * math.sin(math.pi * fk)))
+                    grad.setColorAt(1.0, _with_alpha(QColor("#FFC27A"), 0.0))
+                    p.fillRect(self.rect(), QBrush(grad))
         p.end()
 
     def _paint_edge_glow(self, p: QPainter, cfg: Config, intensity: float) -> None:
         m = self._manager
         style = m._ambient_style()
-        t_anim = m.t
         accent = m.accent_color()
+        prog = m.progress()
+        fk = m.finale_k()
+        # Finale: each effect ends in its own way. Moving effects speed up in their
+        # own direction (time warp) and merge into a fully lit frame.
+        t_anim = m.t + (FINALE_TIME_WARP.get(style, 0.0) * fk * fk if fk is not None else 0.0)
 
-        opacity_factor = self._edge_opacity_factor(style, t_anim, m.progress())
+        opacity_factor = self._edge_opacity_factor(style, t_anim, prog, fk)
         level = max(0.0, min(1.0, intensity * opacity_factor))
+        swell = 0.0         # extra brightness on top of the normal glow (0..1)
+        if fk is not None and style not in ("vignette", "fire", "frost"):
+            swell = FINALE_SWELL.get(style, 0.5) * math.sin(math.pi * min(1.0, fk / 0.6))
+        # Vignette: the same soft edge falloff, but darkening instead of glowing.
+        glow_color = VIGNETTE_COLOR if style == "vignette" else accent
+        # Styles that light only a small part of the border get a brighter base glow.
+        boost = {"vignette": 1.6, "eye_path": 2.2, "ripple": 1.5}.get(style, 1.0)
+        glow_alpha = min(0.85, cfg.overlay_opacity * boost)
 
         if self.phys is None or self.screen_phys is None:   # not placed yet
             paint_edge_strip(p, self._part, self.width(), self.height(),
-                             QColor(accent), cfg.overlay_opacity * level)
+                             QColor(glow_color), glow_alpha * level)
             return
         try:
             dpr = self._screen.devicePixelRatio()
         except RuntimeError:
             return  # QScreen was just destroyed before the rebuild ran
         strip_t = self.phys[1] if self._part in ("top", "bottom") else self.phys[0]
-        key = (self._part, self.phys, self.screen_phys, accent, cfg.overlay_opacity, strip_t)
+        key = (self._part, self.phys, self.screen_phys, glow_color, glow_alpha, strip_t)
         img = self._glow.get(key, self._part, self.phys, self.screen_phys, float(strip_t),
-                             QColor(accent), cfg.overlay_opacity, None, dpr)
+                             QColor(glow_color), glow_alpha, None, dpr)
 
-        bg_gain = 1.0
-        if style == "speed_lines":
-            bg_gain = 0.42
-        elif style == "sparkles":
-            bg_gain = 0.56
+        bg_gain = {"speed_lines": 0.42, "sparkles": 0.56, "frost": 0.30, "roots": 0.28,
+                   "fire": 0.45}.get(style, 1.0)
         p.setOpacity(level * bg_gain)
         p.drawImage(QPointF(0, 0), img)
+        if swell > 0.01:
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+            p.setOpacity(min(1.0, swell * level * bg_gain))
+            p.drawImage(QPointF(0, 0), img)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
         p.setOpacity(1.0)
 
         ox, oy, sw, sh = self._global_frame(dpr)
@@ -492,12 +809,16 @@ class AmbientWindow(_OverlayBase):
         if style == "aurora":
             self._apply_aurora_tint(p, accent, t_anim, ox, oy, sw, sh)
         elif style == "warmup":
-            self._apply_warmup_tint(p, accent, m.progress())
+            # Finale: the escalation cools back down to the calm start color.
+            self._apply_warmup_tint(p, accent, prog if fk is None else prog * (1.0 - _smoothstep(fk / 0.7)))
+        elif style == "sunset":
+            # Finale: sunrise — the colors run back from dusk to a warm morning.
+            self._apply_sunset_tint(p, accent, prog if fk is None else prog * (1.0 - _smoothstep(fk / 0.6)))
 
         # Spatial animation styles multiply alpha via a global screen-space mask so all
         # four edge windows share the exact same continuous field (zero corner seams).
-        if style in ("perimeter", "runner", "wave", "pendulum", "corners", "spinner"):
-            mask = self._build_spatial_mask(style, t_anim, m.progress(), ox, oy, sw, sh)
+        if style in MASK_EDGE_STYLES:
+            mask = self._build_spatial_mask(style, t_anim, prog, ox, oy, sw, sh, m.corner(), fk)
             if mask is not None:
                 p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
                 p.fillRect(self.rect(), mask)
@@ -507,7 +828,110 @@ class AmbientWindow(_OverlayBase):
             self._paint_speed_lines(p, accent, cfg.overlay_opacity, level, t_anim, ox, oy, sw, sh, strip_l)
         elif style == "sparkles":
             strip_l = strip_t / dpr
-            self._paint_sparkles(p, accent, cfg.overlay_opacity, level, t_anim, ox, oy, sw, sh, strip_l)
+            burst = math.sin(math.pi * min(1.0, fk / 0.6)) if fk is not None else 0.0
+            self._paint_sparkles(p, accent, cfg.overlay_opacity, level, t_anim, ox, oy, sw, sh, strip_l, burst)
+        elif style == "fire":
+            self._apply_fire_tint(p, oy, sh)
+            self._paint_fire(p, level, prog, t_anim, ox, oy, sw, sh, strip_t / dpr, fk, cfg.overlay_opacity)
+        elif style in ART_STYLES:
+            strip_l = strip_t / dpr
+            self._paint_art(p, style, accent, cfg.overlay_opacity, level, prog,
+                            ox, oy, sw, sh, strip_l, dpr, m.art_seed, fk)
+        elif style == "vignette" and fk is not None:
+            # Finale: the dark edges lift and a soft light takes their place.
+            light = self._fx_glow.get((self._part, self.phys, self.screen_phys, accent, strip_t), self._part,
+                                      self.phys, self.screen_phys, float(strip_t), QColor(accent),
+                                      min(0.85, cfg.overlay_opacity * 1.6), None, dpr)
+            p.setOpacity(0.8 * math.sin(math.pi * min(1.0, fk / 0.8)) * intensity)
+            p.drawImage(QPointF(0, 0), light)
+            p.setOpacity(1.0)
+
+    def _apply_fire_tint(self, p: QPainter, oy: float, sh: float) -> None:
+        """Recolor the base glow to embers: hotter and stronger towards the bottom."""
+        tint = QLinearGradient(0.0, -oy, 0.0, sh - oy)
+        tint.setColorAt(0.0, QColor("#FF8C3A"))
+        tint.setColorAt(1.0, QColor(FIRE_GLOW))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+        p.fillRect(self.rect(), QBrush(tint))
+        fade = QLinearGradient(0.0, -oy, 0.0, sh - oy)
+        fade.setColorAt(0.0, QColor(0, 0, 0, 70))
+        fade.setColorAt(0.6, QColor(0, 0, 0, 150))
+        fade.setColorAt(1.0, QColor(0, 0, 0, 210))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        p.fillRect(self.rect(), QBrush(fade))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+    def _paint_fire(self, p: QPainter, level: float, prog: float, t: float, ox: float, oy: float,
+                    sw: float, sh: float, strip_l: float, fk: Optional[float],
+                    base_opacity: float = 0.25) -> None:
+        """Flames along the bottom edge that climb the sides, plus rising embers.
+        Additive blending, so overlapping tongues glow hotter in the middle."""
+        if strip_l <= 8.0 or sw <= 0.0 or sh <= 0.0 or level <= 0.001:
+            return
+        # Follows "Glow brightness" like every other effect: at the default 25% the
+        # flames are see-through, so the taskbar and windows stay readable.
+        level *= min(1.0, 0.35 + 1.3 * base_opacity)
+        flare, ember_speed = 1.0, 1.0
+        if fk is not None:      # finale: one big flare, then the fire settles into embers
+            flare = (1.0 + 0.7 * math.sin(math.pi * min(1.0, fk / 0.45))) * (1.0 - 0.85 * _smoothstep((fk - 0.35) / 0.45))
+            ember_speed = 2.2
+        hmul = fire_height(prog) * flare
+        view = QRectF(ox - 4.0, oy - 4.0, self.width() + 8.0, self.height() + 8.0)
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(-ox, -oy)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+
+        def flame(bx: float, by: float, dx: float, dy: float, w: float, h: float, sway: float,
+                  lean: tuple[float, float]) -> None:
+            if h < 2.0:
+                return
+            box = QRectF(min(bx, bx + dx * h) - w - abs(sway) - h * 0.4, min(by, by + dy * h) - w - abs(sway) - h * 0.4,
+                         abs(dx * h) + 2 * w + 2 * abs(sway) + h * 0.8, abs(dy * h) + 2 * w + 2 * abs(sway) + h * 0.8)
+            if not box.intersects(view):
+                return
+            for stops, wk, hk in ((FIRE_STOPS, 1.0, 1.0), (FIRE_CORE_STOPS, 0.45, 0.5)):   # flame + hot core
+                path, tip = _flame_path(bx, by, dx, dy, w * wk, h * hk, sway * hk, lean)
+                grad = QLinearGradient(QPointF(bx, by), tip)
+                for pos, col, a in stops:
+                    grad.setColorAt(pos, _with_alpha(QColor(col), a * level))
+                p.setBrush(QBrush(grad))
+                p.drawPath(path)
+
+        base_w = max(16.0, sw / 70.0 * 3.2)
+        for u, hf, sp, ph in _FIRE_BOTTOM:
+            flick = 0.80 + 0.16 * math.sin(t * sp * 2.0 * math.pi + ph) + 0.06 * math.sin(t * sp * 5.3 + 2.0 * ph)
+            h = strip_l * 0.8 * hf * hmul * flick       # lower at the bottom (taskbar)
+            w = base_w * (0.75 + 0.45 * hf)
+            flame(u * sw, sh, 0.0, -1.0, w, min(h, strip_l * 1.4), w * 0.45 * math.sin(t * sp * 3.1 + ph), (0.0, 0.0))
+        side_w = max(16.0, sh * FIRE_SIDE_REACH / 16.0 * 2.6)
+        for v, hf, sp, ph in _FIRE_SIDE:
+            reach = (1.0 - v / FIRE_SIDE_REACH) ** 0.8          # flames get smaller further up
+            flick = 0.80 + 0.16 * math.sin(t * sp * 2.0 * math.pi + ph) + 0.06 * math.sin(t * sp * 4.7 + ph)
+            h = strip_l * 0.95 * hf * reach * hmul * flick
+            w = side_w * (0.7 + 0.4 * hf) * (0.5 + 0.5 * reach)
+            y = sh - v * sh
+            sway = w * 0.35 * math.sin(t * sp * 2.9 + ph)
+            flame(0.0, y, 1.0, 0.0, w, h, sway, (0.0, -0.35))
+            flame(sw, y, -1.0, 0.0, w, h, -sway, (0.0, -0.35))
+
+        ember_c = QColor("#FFC468")
+        for u, sp, ph, size, drift in _FIRE_EMBERS:
+            local = (t * sp * 0.45 * ember_speed + ph) % 1.0
+            x = u * sw + drift * 16.0 * math.sin(local * 7.0 + ph * 6.0)
+            y = sh - local * strip_l * 0.95
+            if not view.contains(QPointF(x, y)):
+                continue
+            tw = 0.75 + 0.25 * math.sin(t * 9.0 + ph * 40.0)
+            a = level * (1.0 - local) ** 1.3 * tw * min(1.0, local * 8.0) * (0.6 + 0.4 * min(1.0, hmul))
+            if a <= 0.02:
+                continue
+            p.setBrush(_with_alpha(ember_c, a * 0.25))
+            p.drawEllipse(QPointF(x, y), size * 2.6, size * 2.6)
+            p.setBrush(_with_alpha(ember_c, a))
+            p.drawEllipse(QPointF(x, y), size, size)
+        p.restore()
 
     def _global_frame(self, dpr: float) -> tuple[float, float, float, float]:
         """(ox, oy, sw, sh) of this strip inside the full monitor, in logical px."""
@@ -524,7 +948,19 @@ class AmbientWindow(_OverlayBase):
             return 0.0, t_l, sw, sh
         return sw - t_l, t_l, sw, sh
 
-    def _edge_opacity_factor(self, style: str, t: float, prog: float) -> float:
+    def _edge_opacity_factor(self, style: str, t: float, prog: float, fk: Optional[float] = None) -> float:
+        if fk is not None:
+            if style == "blink_stay":          # two quick blinks
+                return 0.35 + 0.65 * (0.5 + 0.5 * math.cos(2.0 * math.pi * min(1.0, fk / 0.6) * 2.0))
+            if style == "heartbeat":           # one last strong beat, then calm
+                return 0.25 + 0.75 * max(math.exp(-((fk - 0.18) / 0.07) ** 2),
+                                         0.6 * math.exp(-((fk - 0.36) / 0.08) ** 2), 0.4)
+            if style == "breathing":           # one deep breath in … and out
+                return 0.15 + 0.85 * (_smoothstep(fk / 0.35) if fk < 0.35 else 1.0 - _smoothstep((fk - 0.35) / 0.65))
+            if style == "vignette":            # the darkening lifts
+                return 1.0 - _smoothstep(fk / 0.6)
+            if style in ("steady", "once", "warmup", "aurora"):
+                return 1.0
         if style == "heartbeat":
             c = t % 5.0
             p1 = math.exp(-((c - 0.45) / 0.16) ** 2)
@@ -533,7 +969,14 @@ class AmbientWindow(_OverlayBase):
         if style == "warmup":
             breath = 0.78 + 0.22 * math.sin(2.0 * math.pi * t / EDGE_BREATH_S)
             return min(1.0, (0.55 + 0.50 * prog) * breath)
-        if style in ("perimeter", "runner", "wave", "pendulum", "corners", "speed_lines", "sparkles", "spinner"):
+        if style == "breathing":
+            # Box breathing: inhale (glow rises), hold, exhale (glow falls), hold.
+            phase, k = divmod(t % (4.0 * BREATH_PHASE_S), BREATH_PHASE_S)
+            k /= BREATH_PHASE_S
+            v = (_smoothstep(k), 1.0, 1.0 - _smoothstep(k), 0.0)[int(phase)]
+            return 0.10 + 0.90 * v
+        if style in MASK_EDGE_STYLES or style in ART_STYLES or style in (
+                "speed_lines", "sparkles", "vignette"):
             return 1.0
         breath = 0.5 + 0.5 * math.sin(2 * math.pi * t / EDGE_BREATH_S)
         return 0.65 + 0.35 * breath
@@ -545,7 +988,75 @@ class AmbientWindow(_OverlayBase):
 
     @staticmethod
     def _build_spatial_mask(
-        style: str, t: float, prog: float, ox: float, oy: float, sw: float, sh: float
+        style: str, t: float, prog: float, ox: float, oy: float, sw: float, sh: float,
+        corner: str = "bottom_right", fk: Optional[float] = None,
+    ) -> Optional[QBrush]:
+        """The effect's alpha mask; during the finale each style ends in its own way
+        and then merges into a fully lit frame (which the finale level fades out)."""
+        base = AmbientWindow._base_spatial_mask
+        if fk is None:
+            return base(style, t, prog, ox, oy, sw, sh, corner)
+        lift = _smoothstep((fk - 0.25) / 0.35)
+        if style == "perimeter":
+            # The spent border refills clockwise from the top-left, then glows whole.
+            brush = base(style, t, 1.0 - _smoothstep(fk / 0.5), ox, oy, sw, sh, corner)
+            lift = 0.0
+        elif style == "hourglass":
+            # Full glass; one bright shine rises from the bottom to the top.
+            y = sh * (1.0 - min(1.0, fk / 0.55))
+            soft = max(1.0, sh * 0.08)
+            grad = QLinearGradient(0.0, -oy, 0.0, sh - oy)
+            for i in range(33):
+                f = i / 32
+                a = 0.75 + 0.25 * math.exp(-((f * sh - y) / soft) ** 2)
+                grad.setColorAt(f, QColor(0, 0, 0, int(255 * a)))
+            return QBrush(grad)
+        elif style == "sunset":
+            brush = base(style, t, prog * (1.0 - _smoothstep(fk / 0.6)), ox, oy, sw, sh, corner)
+        elif style == "corners":
+            # All four corners light at once and grow along the edges until they meet.
+            cx, cy = sw / 2.0 - ox, sh / 2.0 - oy
+            tl = AmbientWindow._tl_angle_deg(sw, sh)
+            tr = math.degrees(math.atan2(sh / 2.0, sw / 2.0))
+            centers = (tl / 360.0, tr / 360.0, (360.0 - tr) / 360.0, (360.0 - tl) / 360.0)
+            spread = 0.08 + 0.5 * _smoothstep(fk / 0.55)
+            grad = QConicalGradient(cx, cy, 0.0)
+            for i in range(49):
+                pos = i / 48
+                a = max(math.exp(-((min(abs(pos - c), 1.0 - abs(pos - c)) / spread) ** 2)) for c in centers)
+                grad.setColorAt(pos, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
+            return QBrush(grad)
+        elif style == "pendulum":
+            # The swing settles in the middle: both sides glow equally.
+            settle = _smoothstep(fk / 0.5)
+            phase = 0.5 + 0.5 * math.sin(2.0 * math.pi * t / 5.0) * (1.0 - settle)
+            grad = QLinearGradient(-ox, 0.0, sw - ox, 0.0)
+            grad.setColorAt(0.0, QColor(0, 0, 0, int(255 * (0.12 + 0.88 * phase))))
+            grad.setColorAt(1.0, QColor(0, 0, 0, int(255 * (0.12 + 0.88 * (1.0 - phase)))))
+            brush = QBrush(grad)
+            lift = _smoothstep((fk - 0.2) / 0.3)
+        else:
+            # runner, spinner, eye path, wave, ripple: already sped up by the time warp.
+            brush = base(style, t, prog, ox, oy, sw, sh, corner)
+        return AmbientWindow._lift_mask(brush, lift)
+
+    @staticmethod
+    def _lift_mask(brush: Optional[QBrush], lift: float) -> Optional[QBrush]:
+        """Raise every alpha of a mask towards fully opaque (lift 0..1)."""
+        if brush is None or lift <= 0.001:
+            return brush
+        grad = brush.gradient()
+        if grad is None:
+            c = brush.color()
+            return QBrush(QColor(0, 0, 0, int(c.alpha() + (255 - c.alpha()) * lift)))
+        grad.setStops([(pos, QColor(0, 0, 0, int(c.alpha() + (255 - c.alpha()) * lift)))
+                       for pos, c in grad.stops()])
+        return QBrush(grad)
+
+    @staticmethod
+    def _base_spatial_mask(
+        style: str, t: float, prog: float, ox: float, oy: float, sw: float, sh: float,
+        corner: str = "bottom_right",
     ) -> Optional[QBrush]:
         if style == "wave":
             ph = (t % 4.5) / 3.0
@@ -559,6 +1070,53 @@ class AmbientWindow(_OverlayBase):
                 f = i / steps
                 sy = f * sh
                 a = 0.08 + 0.92 * wave_env * math.exp(-((sy - yc) / sigma) ** 2)
+                grad.setColorAt(f, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
+            return QBrush(grad)
+
+        if style == "hourglass":
+            # The lit part rises from the bottom edge as the break runs, with a
+            # slightly brighter "surface" line where the fill currently ends.
+            surface = sh * (1.0 - prog)
+            soft = max(1.0, sh * 0.06)
+            grad = QLinearGradient(0.0, -oy, 0.0, sh - oy)
+            steps = 32
+            for i in range(steps + 1):
+                f = i / steps
+                sy = f * sh
+                filled = _smoothstep((sy - (surface - soft)) / (2.0 * soft))
+                rim = 0.35 * math.exp(-((sy - surface) / soft) ** 2) if 0.0 < prog < 1.0 else 0.0
+                a = 0.10 + 0.90 * filled + rim
+                grad.setColorAt(f, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
+            return QBrush(grad)
+
+        if style == "sunset":
+            # Bright "horizon" at the bottom; the sky above fades out as the break runs.
+            top = 0.05 + 0.40 * (1.0 - prog)
+            grad = QLinearGradient(0.0, -oy, 0.0, sh - oy)
+            steps = 16
+            for i in range(steps + 1):
+                f = i / steps
+                a = top + (1.0 - top) * f ** 1.4
+                grad.setColorAt(f, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
+            return QBrush(grad)
+
+        if style == "ripple":
+            # Rings travelling outward from the corner that holds the countdown.
+            cx0 = 0.0 if corner.endswith("left") else sw
+            cy0 = 0.0 if corner.startswith("top") else sh
+            radius = max(1.0, math.hypot(sw, sh))
+            grad = QRadialGradient(cx0 - ox, cy0 - oy, radius)
+            spacing = 0.16
+            shift = (t / 2.4) % 1.0
+            steps = 120
+            for i in range(steps + 1):
+                f = i / steps
+                ring = 0.0
+                k = math.floor(f / spacing - shift)
+                for j in (k, k + 1):
+                    r = (j + shift) * spacing
+                    ring = max(ring, math.exp(-((f - r) / 0.028) ** 2))
+                a = 0.10 + 0.90 * ring * (1.0 - 0.55 * f)
                 grad.setColorAt(f, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
             return QBrush(grad)
 
@@ -643,6 +1201,28 @@ class AmbientWindow(_OverlayBase):
                 a = floor + (1.0 - floor) * peak
                 grad.setColorAt(pos, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
             return QBrush(grad)
+        if style == "eye_path":
+            # One small light that travels TL → TR → BR → BL and rests in each corner,
+            # so the eyes have something to follow (a simple eye-movement exercise).
+            tr_deg = math.degrees(math.atan2(sh / 2.0, sw / 2.0))
+            stops_deg = (tl_deg, tr_deg, -tr_deg, -tl_deg, tl_deg - 360.0)
+            seg = EYE_MOVE_S + EYE_DWELL_S
+            idx, k = divmod(t % (4.0 * seg), seg)
+            idx = int(idx)
+            move = _smoothstep((k - EYE_DWELL_S) / EYE_MOVE_S) if k > EYE_DWELL_S else 0.0
+            head = (stops_deg[idx] + (stops_deg[idx + 1] - stops_deg[idx]) * move) % 360.0
+            grad = QConicalGradient(cx, cy, head)
+            width = 0.028
+            floor = 0.03
+            for pos in (0.0, 0.007, 0.014, 0.021, 0.028, 0.038, 0.05, 0.065, 0.09, 0.5):
+                a = floor + (1.0 - floor) * math.exp(-((pos / width) ** 2))
+                c = QColor(0, 0, 0, int(255 * a))
+                grad.setColorAt(pos, c)
+                if pos > 0.0:
+                    grad.setColorAt(1.0 - pos, c)
+            grad.setColorAt(1.0, QColor(0, 0, 0, 255))
+            return QBrush(grad)
+
         if style == "corners":
             diag = 0.5 + 0.5 * math.sin(2.0 * math.pi * t / 4.0)
             w_d1 = 0.12 + 0.88 * diag          # TL + BR
@@ -697,6 +1277,122 @@ class AmbientWindow(_OverlayBase):
         p.fillRect(self.rect(), c)
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
+    def _apply_sunset_tint(self, p: QPainter, accent: str, prog: float) -> None:
+        start = QColor(accent)
+        gold = QColor("#FF9A3C")
+        dusk = QColor("#C8416A")
+        c = _blend_qcolor(start, gold, prog * 2.0) if prog < 0.5 else _blend_qcolor(gold, dusk, (prog - 0.5) * 2.0)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+        p.fillRect(self.rect(), c)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+    def _paint_art(
+        self, p: QPainter, style: str, accent: str, base_opacity: float, level: float, prog: float,
+        ox: float, oy: float, sw: float, sh: float, strip_l: float, dpr: float, seed: int,
+        fk: Optional[float] = None,
+    ) -> None:
+        """Frost / roots growing in from the edges. Newly born segments are drawn into
+        a cached image, so a frame costs only a few line draws plus one blit."""
+        if strip_l <= 6.0 or sw <= 0.0 or sh <= 0.0 or self.phys is None:
+            return
+        key = (style, round(sw), round(sh), round(strip_l), seed, accent, base_opacity,
+               self.phys, round(ox), round(oy), dpr)
+        if key != self._art_key:
+            margin = 12.0
+            view = QRectF(ox - margin, oy - margin, self.width() + 2 * margin, self.height() + 2 * margin)
+            segs = []
+            for seg in art_segments(style, sw, sh, strip_l, seed):
+                _b, x1, y1, x2, y2, _w = seg
+                if view.intersects(QRectF(min(x1, x2), min(y1, y2), abs(x2 - x1) + 0.1, abs(y2 - y1) + 0.1)):
+                    segs.append(seg)
+            self._art_segs = segs
+            self._art_births = [seg[0] for seg in segs]
+            img = QImage(max(1, self.phys[0]), max(1, self.phys[1]), QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(0)
+            self._art_img = img
+            self._art_drawn = 0
+            self._art_key = key
+        img = self._art_img
+        if img is None:
+            return
+        upto = bisect.bisect_right(self._art_births, art_growth(prog))
+        if upto < self._art_drawn:          # progress went back (new preview): start over
+            img.fill(0)
+            self._art_drawn = 0
+        if upto > self._art_drawn:
+            halo_c, core_c = art_colors(style, QColor(accent))
+            if style == "roots":
+                # Opaque bark with a dark outline: overlapping strokes do not add up into
+                # beads, and a root drawn later covers the ones below it (woven look).
+                # Transparency is applied once, when the image is drawn.
+                halo_scale = 1.7
+            else:
+                gain = min(1.0, 0.55 + 0.9 * base_opacity)
+                halo_c = _with_alpha(halo_c, 0.20 * gain)
+                core_c = _with_alpha(core_c, 0.85 * gain)
+                halo_scale = 3.2
+            ip = QPainter(img)
+            ip.setRenderHint(QPainter.RenderHint.Antialiasing)
+            ip.translate(-ox, -oy)
+            halo_pen = QPen(halo_c)
+            halo_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            core_pen = QPen(core_c)
+            core_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            batch = self._art_segs[self._art_drawn:upto]
+            for pen, scale in ((halo_pen, halo_scale), (core_pen, 1.0)):   # halos first, cores on top
+                for _b, x1, y1, x2, y2, w in batch:
+                    pen.setWidthF(w * scale)
+                    ip.setPen(pen)
+                    ip.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+            ip.end()
+            self._art_drawn = upto
+        if fk is not None and style == "frost":
+            # Finale: the frost melts — it fades while sliding down like thaw water.
+            melt = _smoothstep(fk / 0.6)
+            p.setOpacity(level * (1.0 - melt))
+            p.drawImage(QPointF(0, 10.0 * melt * melt), img)
+            p.setOpacity(1.0)
+            return
+        p.setOpacity(level * (min(0.9, 0.45 + 0.9 * base_opacity) if style == "roots" else 1.0))
+        p.drawImage(QPointF(0, 0), img)
+        p.setOpacity(1.0)
+        if fk is not None and style == "roots":
+            self._paint_blossoms(p, accent, level, prog, fk, ox, oy, sw, sh, strip_l, seed)
+
+    def _paint_blossoms(self, p: QPainter, accent: str, level: float, prog: float, fk: float,
+                        ox: float, oy: float, sw: float, sh: float, strip_l: float, seed: int) -> None:
+        """Finale of the roots: small five-petal flowers open on the grown tips."""
+        grown = art_growth(prog)
+        petal = _blend_qcolor(QColor(accent), QColor("#FFE3EE"), 0.6)
+        heart = QColor("#FFE08A")
+        scale = max(1.0, strip_l / 110.0)
+        view = QRectF(ox - 20.0, oy - 20.0, self.width() + 40.0, self.height() + 40.0)
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(-ox, -oy)
+        p.setPen(Qt.PenStyle.NoPen)
+        for birth, x, y, size, delay, rot in art_tips("roots", sw, sh, strip_l, seed):
+            if birth > grown or not view.contains(QPointF(x, y)):
+                continue
+            k = (fk - delay * 0.6) / 0.3
+            if k <= 0.0:
+                continue
+            k = min(1.0, k)
+            s = _ease_out(k) * (1.0 + 0.18 * math.sin(math.pi * k))   # a small bounce
+            r = size * 1.6 * scale * s
+            p.save()
+            p.translate(x, y)
+            p.rotate(rot + 30.0 * k)
+            p.setBrush(_with_alpha(petal, 0.92 * level))
+            for _ in range(5):
+                p.rotate(72.0)
+                p.drawEllipse(QPointF(0.0, -r * 0.55), r * 0.40, r * 0.60)
+            p.setBrush(_with_alpha(heart, level))
+            p.drawEllipse(QPointF(0.0, 0.0), r * 0.30, r * 0.30)
+            p.restore()
+        p.restore()
+
     def _paint_speed_lines(
         self, p: QPainter, accent: str, base_opacity: float, level: float,
         t: float, ox: float, oy: float, sw: float, sh: float, strip_l: float,
@@ -723,15 +1419,16 @@ class AmbientWindow(_OverlayBase):
 
         for u, len_frac, half_w, speed, phase in _SPEED_LINE_SPECS:
             # Anchor evenly around the outer perimeter so all four corners are framed too.
+            # (nx, ny) = inward normal of the edge the ray starts on.
             d = u * perim
             if d < sw:
-                bx, by = d, 0.0
+                bx, by, nx, ny = d, 0.0, 0.0, 1.0
             elif d < sw + sh:
-                bx, by = sw, d - sw
+                bx, by, nx, ny = sw, d - sw, -1.0, 0.0
             elif d < 2.0 * sw + sh:
-                bx, by = sw - (d - sw - sh), sh
+                bx, by, nx, ny = sw - (d - sw - sh), sh, 0.0, -1.0
             else:
-                bx, by = 0.0, sh - (d - 2.0 * sw - sh)
+                bx, by, nx, ny = 0.0, sh - (d - 2.0 * sw - sh), 1.0, 0.0
 
             # Unit vector pointing gently inward toward the screen center.
             vx, vy = cx - bx, cy - by
@@ -755,8 +1452,19 @@ class AmbientWindow(_OverlayBase):
             ey = by + iny * length
 
             halo_w = half_w * 3.8
-            ray_rect = QRectF(min(bx, ex) - halo_w, min(by, ey) - halo_w,
-                              abs(ex - bx) + 2.0 * halo_w, abs(ey - by) + 2.0 * halo_w)
+            # The ray is tilted towards the screen centre, so a base perpendicular to
+            # the ray would cross the screen edge at an angle and show a sharp oblique
+            # cut. Start the wedge far enough behind the edge that its whole base lies
+            # off-screen: the visible start is then cut by the screen edge itself.
+            along_n = abs(inx * nx + iny * ny)              # ray direction · edge normal
+            across = abs(-iny * nx + inx * ny)              # base direction · edge normal
+            back = (halo_w * across) / max(0.25, along_n) + 2.0
+            sx, sy = bx - inx * back, by - iny * back
+            total = back + length
+            edge_f = back / total                           # where the screen edge cuts the ray
+
+            ray_rect = QRectF(min(sx, ex) - halo_w, min(sy, ey) - halo_w,
+                              abs(ex - sx) + 2.0 * halo_w, abs(ey - sy) + 2.0 * halo_w)
             if not ray_rect.intersects(view):
                 continue
 
@@ -765,6 +1473,10 @@ class AmbientWindow(_OverlayBase):
                 continue
 
             # Layered feathered wedges produce a silky-soft luminous ray (no hard edges).
+            # The ray also fades in over its first stretch, so it grows out of the edge.
+            rest = 1.0 - edge_f
+            f_peak = edge_f + 0.14 * rest
+            f_mid = edge_f + 0.50 * rest
             for w_now, a_now, c_start in (
                 (halo_w, alpha * 0.14, accent_c),
                 (half_w * 2.3, alpha * 0.22, accent_c),
@@ -773,13 +1485,15 @@ class AmbientWindow(_OverlayBase):
             ):
                 px, py = -iny * w_now, inx * w_now
                 poly = QPolygonF([
-                    QPointF(bx + px, by + py),
+                    QPointF(sx + px, sy + py),
                     QPointF(ex, ey),
-                    QPointF(bx - px, by - py),
+                    QPointF(sx - px, sy - py),
                 ])
-                grad = QLinearGradient(bx, by, ex, ey)
-                grad.setColorAt(0.0, _with_alpha(c_start, a_now))
-                grad.setColorAt(0.45, _with_alpha(accent_c, a_now * 0.55))
+                grad = QLinearGradient(sx, sy, ex, ey)
+                grad.setColorAt(0.0, _with_alpha(c_start, 0.0))
+                grad.setColorAt(edge_f, _with_alpha(c_start, a_now * 0.35))
+                grad.setColorAt(f_peak, _with_alpha(c_start, a_now))
+                grad.setColorAt(f_mid, _with_alpha(accent_c, a_now * 0.55))
                 grad.setColorAt(1.0, _with_alpha(accent_c, 0.0))
                 p.setBrush(QBrush(grad))
                 p.drawPolygon(poly)
@@ -788,7 +1502,7 @@ class AmbientWindow(_OverlayBase):
 
     def _paint_sparkles(
         self, p: QPainter, accent: str, base_opacity: float, level: float,
-        t: float, ox: float, oy: float, sw: float, sh: float, strip_l: float,
+        t: float, ox: float, oy: float, sw: float, sh: float, strip_l: float, burst: float = 0.0,
     ) -> None:
         """Dreamy 4-point star sparkles and bokeh motes drifting softly along the border.
 
@@ -801,7 +1515,7 @@ class AmbientWindow(_OverlayBase):
         accent_c = QColor(accent)
         halo_c = _blend_qcolor(accent_c, QColor("#FFFFFF"), 0.42)
         core_c = _blend_qcolor(accent_c, QColor("#FFFFFF"), 0.78)
-        gain = min(0.92, 0.40 + 0.90 * base_opacity) * level
+        gain = min(0.92, 0.40 + 0.90 * base_opacity) * level * (1.0 + 0.5 * burst)
         view = QRectF(ox, oy, float(self.width()), float(self.height()))
 
         p.save()
@@ -812,9 +1526,10 @@ class AmbientWindow(_OverlayBase):
         for u, depth_frac, size_norm, period, phase, is_star, rot_dir in _SPARKLE_SPECS:
             local = ((t / period) + phase) % 1.0
             # Quiet pause between twinkles (active for 70% of each particle's cycle).
-            if local > 0.70:
+            if local > 0.70 and burst < 0.3:
                 continue
-            life = local / 0.70
+            life = local / 0.70 if local <= 0.70 else 0.5
+            life += (0.5 - life) * burst      # finale: every sparkle shines at once
             env = math.sin(math.pi * life) ** 1.5
             alpha = gain * env
             if alpha <= 0.015:
@@ -882,13 +1597,11 @@ class AmbientWindow(_OverlayBase):
 class TopBarWindow(_OverlayBase):
     """Thin progress bar on the matching screen edge: bottom edge when the countdown
     is in a bottom corner, top edge when the countdown is in a top corner. Its length
-    is the share of the break that is still left, anchored on the countdown's side.
-    Pulses gently in Bar mode."""
+    is the share of the break that is still left, anchored on the countdown's side."""
 
-    def __init__(self, manager: "OverlayManager", screen: QScreen, breathing: bool) -> None:
+    def __init__(self, manager: "OverlayManager", screen: QScreen) -> None:
         super().__init__(manager, screen)
-        self._breathing = breathing
-        self.steady_fps = BAR_BREATH_FPS if breathing else BAR_STATIC_FPS
+        self.steady_fps = BAR_STATIC_FPS
 
     def _at_top(self) -> bool:
         return self._manager.corner().startswith("top")
@@ -912,16 +1625,11 @@ class TopBarWindow(_OverlayBase):
         p = QPainter(self)
         self._clear(p)
         m = self._manager
-        intensity = m.intensity
+        intensity = m.hud_intensity()
         if intensity > 0.001:
             cfg = m.config()
             w, h = self.width(), self.height()
-            if self._breathing:
-                breath = 0.5 + 0.5 * math.sin(2 * math.pi * m.t / BAR_BREATH_S)
-                factor = 0.7 + 0.3 * breath
-            else:
-                factor = 0.9
-            alpha = cfg.bar_opacity * intensity * factor
+            alpha = cfg.bar_opacity * intensity * 0.9
             base = QColor(m.accent_color())
             p.fillRect(QRectF(0, 0, w, h), _with_alpha(base, alpha * 0.25))   # faint track
             # Remaining time sits on the same side as the countdown corner.
@@ -1228,7 +1936,7 @@ class CountdownWindow(_OverlayBase):
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         self._clear(p)
-        intensity = self._manager.intensity
+        intensity = self._manager.hud_intensity()
         if intensity > 0.001:
             number, hint = self._texts()
             number_font, hint_font, button_font = self._fonts()
@@ -1249,12 +1957,27 @@ class CountdownWindow(_OverlayBase):
                 p.drawText(QRectF(pill.left(), self._since_y(e), pill.width(), SINCE_LINE_H),
                            int(Qt.AlignmentFlag.AlignCenter), since_text)
 
-            p.setFont(number_font)
-            p.setPen(QColor(255, 255, 255, int(225 * intensity)))
-            p.drawText(QRectF(pill.left(), self._number_y(e, bool(hint)), pill.width(), 28),
-                       int(Qt.AlignmentFlag.AlignCenter), number)
+            fk = self._manager.finale_k()
+            number_rect = QRectF(pill.left(), self._number_y(e, bool(hint)), pill.width(), 28)
+            number_alpha = 1.0 if fk is None else 1.0 - _smoothstep(fk / 0.12)
+            if number_alpha > 0.01:
+                p.setFont(number_font)
+                p.setPen(QColor(255, 255, 255, int(225 * intensity * number_alpha)))
+                p.drawText(number_rect, int(Qt.AlignmentFlag.AlignCenter), number)
+            if fk is not None:
+                # Break completed: the time turns into a check mark.
+                k = _smoothstep(fk / 0.18)
+                c = number_rect.center()
+                pen = QPen(_with_alpha(_blend_qcolor(QColor(self._manager.accent_color()), QColor("#FFFFFF"), 0.5),
+                                       intensity * k), 3.0)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                p.setPen(pen)
+                sz = 8.0 * (0.7 + 0.3 * k)
+                p.drawPolyline([QPointF(c.x() - sz, c.y()), QPointF(c.x() - sz * 0.3, c.y() + sz * 0.7),
+                                QPointF(c.x() + sz, c.y() - sz * 0.8)])
 
-            hint_alpha = max(0.0, 1.0 - 2.0 * e) * intensity      # gone at half-open
+            hint_alpha = max(0.0, 1.0 - 2.0 * e) * intensity * number_alpha   # gone at half-open
             if hint and hint_alpha > 0.01:
                 p.setFont(hint_font)
                 p.setPen(QColor(255, 255, 255, int(150 * hint_alpha)))
@@ -1485,7 +2208,7 @@ class WarningOverlay(QObject):
         return self._config()
 
     def color(self) -> str:
-        return self.color_override or self._config().overlay_color
+        return self.color_override or base_color(self._config())
 
     def set_color(self, color: Optional[str]) -> None:
         if color != self.color_override:
@@ -1836,7 +2559,7 @@ class OverlayManager(QObject):
         self._style_provider = style_provider
         self._since_break_provider = since_break_provider
         self._windows: list[_OverlayBase] = []
-        self._spec: tuple = (None, False, False, False)
+        self._spec: tuple = (None, False, False)
         self._want_visible = False
         self._linear = 0.0          # linear fade parameter 0..1
         self._target = 0.0
@@ -1847,6 +2570,9 @@ class OverlayManager(QObject):
         self._ambient_level = 1.0
         self._ambient_phase = ANIM
         self._ambient_dropped = False   # ambient windows destroyed after once/blink
+        self.art_seed = 0               # frost / roots pattern of the current break
+        self._finale_t0: Optional[float] = None   # "well done" ending is running
+        self._finale_from = 1.0
         self._hover_since: Optional[float] = None
         self._hover_need = HOVER_OPEN_S
         self._away_since: Optional[float] = None
@@ -1881,10 +2607,10 @@ class OverlayManager(QObject):
         return self._config()
 
     def corner(self) -> str:
-        return self._corner_provider() if self._corner_provider else self._config().hud_corner
+        return self._corner_provider() if self._corner_provider else base_corner(self._config())
 
     def accent_color(self) -> str:
-        return self._color_provider() if self._color_provider else self._config().overlay_color
+        return self._color_provider() if self._color_provider else base_color(self._config())
 
     def since_break(self) -> tuple[float, int]:
         return self._since_break_provider() if self._since_break_provider else (0.0, 0)
@@ -1904,24 +2630,42 @@ class OverlayManager(QObject):
         mode = self._spec[0]
         cfg = self._config()
         if mode == "edge_glow":
-            return cfg.edge_style
+            return "steady"
         if mode == "warm_dim":
             return cfg.dim_style
         return "steady"
 
     def ambient_animating(self) -> bool:
+        if self._finale_t0 is not None:
+            return True
         return self._ambient_style() != "steady" and self._ambient_phase == ANIM
+
+    def finale_k(self) -> Optional[float]:
+        """0..1 through the finale, or None when no finale is running."""
+        if self._finale_t0 is None:
+            return None
+        return max(0.0, min(1.0, (time.monotonic() - self._finale_t0) / FINALE_S))
+
+    def hud_intensity(self) -> float:
+        """The panel and bar stay during the first half of the finale (check mark)."""
+        k = self.finale_k()
+        if k is None:
+            return self.intensity
+        return self.intensity * (1.0 - _smoothstep((k - 0.55) / 0.35))
 
     def ambient_level(self) -> float:
         """Opacity factor for ambient windows. Steady: the shared fade. Once/blink:
         their own envelope, still faded out together with the HUD when a break ends."""
+        k = self.finale_k()
+        if k is not None:
+            return finale_envelope(k, self._finale_from)
         if self._ambient_style() == "steady":
             return self.intensity
         level = self._ambient_level
         return level if self._target > 0 else level * self.intensity
 
     def _update_ambient(self, now: float) -> None:
-        if self._target <= 0:
+        if self._target <= 0 or self._finale_t0 is not None:
             return  # freeze envelope while fading out so blinking never pulses upward
         cfg = self._config()
         level, phase = ambient_envelope(
@@ -1951,7 +2695,7 @@ class OverlayManager(QObject):
         return bool(self._spec[1])
 
     def request_action(self, name: str) -> None:
-        if self._target <= 0:   # ignore clicks while the HUD is already fading out
+        if self._target <= 0 or self._finale_t0 is not None:   # ignore clicks while the HUD is already fading out
             return
         sig = self.end_requested if name == "end" else self.postpone_requested
         QTimer.singleShot(0, sig.emit)
@@ -1973,7 +2717,7 @@ class OverlayManager(QObject):
         hud = self._hud()
         if hud is None:
             return False
-        if self._target <= 0:
+        if self._target <= 0 or self._finale_t0 is not None:
             hud.charge = None
             return False
         if (self.remaining() >= 3600) != hud._long_countdown:
@@ -2030,16 +2774,18 @@ class OverlayManager(QObject):
         return animating or hud.charge is not None
 
     # --- public --------------------------------------------------------------
-    def show(self, ambient: Optional[str], top_bar: bool, countdown: bool, bar_breathing: bool) -> None:
-        spec = (ambient, top_bar, countdown, bar_breathing)
+    def show(self, ambient: Optional[str], top_bar: bool, countdown: bool) -> None:
+        spec = (ambient, top_bar, countdown)
         if self._windows and (spec != self._spec or self._ambient_dropped):
             self._destroy_windows()
             self._linear = self.intensity = 0.0
         self._spec = spec
+        self._finale_t0 = None
         self._target = 1.0
         self._want_visible = True
         self._ambient_t0 = time.monotonic()
         self._ambient_level, self._ambient_phase, self._ambient_dropped = 0.0, ANIM, False
+        self.art_seed = random.randrange(1 << 30)
         self._hover_since = self._away_since = None
         self._animate = win32.animations_enabled()
         if not self._windows:
@@ -2047,17 +2793,31 @@ class OverlayManager(QObject):
             self._create_windows()
         self._start_animation()
 
-    def hide(self) -> None:
-        self._target = 0.0
+    def hide(self, finale: bool = False) -> None:
+        """finale=True: the break ran to its end — play the short "well done" ending
+        (FINALE_S) instead of the plain fade-out."""
         hud = self._hud()
         if hud is not None:
             hud.set_interactive(False)   # no clicks while fading out; the look stays as is
+        if (finale and self._windows and self._target > 0 and self._finale_t0 is None
+                and self._spec[0] and self._animate and self._linear >= 1.0):
+            self._finale_from = self.ambient_level()
+            self._finale_t0 = time.monotonic()
+            if self._ambient_dropped:          # once-style Warm Dim: bring the layer back
+                self._ambient_dropped = False
+                self._windows = self._make_ambient_windows() + self._windows
+            log.info("Break finale")
+            self._start_animation()
+            return
+        self._finale_t0 = None
+        self._target = 0.0
         if self._windows:
             self._start_animation()
 
     def hide_immediately(self) -> None:
         self._timer.stop()
         self._rebuild_timer.stop()
+        self._finale_t0 = None
         self._want_visible = False
         self._linear = self._target = self.intensity = 0.0
         self._destroy_windows()
@@ -2073,17 +2833,16 @@ class OverlayManager(QObject):
 
     # ---------------------------------------------------------------- private
     def _create_windows(self) -> None:
-        ambient, top_bar, countdown, breathing = self._spec
+        ambient, top_bar, countdown = self._spec
         cfg = self._config()
         self.fullscreen_monitor = win32.fullscreen_monitor_rect()
         hud = self._hud_screen if self._hud_screen is not None else hud_screen(cfg)
         created: list[_OverlayBase] = []
         if ambient and not self._ambient_dropped:
-            parts = EDGE_PARTS if ambient == "edge_glow" else ("full",)
-            created += [AmbientWindow(self, s, ambient, part) for s in effect_screens(cfg) for part in parts]
+            created += self._make_ambient_windows(show=False)
         # Created last → sit above the ambient layer in the topmost band.
         if top_bar and hud is not None:
-            created.append(TopBarWindow(self, hud, breathing))
+            created.append(TopBarWindow(self, hud))
         if countdown and hud is not None:
             created.append(CountdownWindow(self, hud))
         for w in created:
@@ -2092,6 +2851,18 @@ class OverlayManager(QObject):
         if created:
             self._top_timer.start()
             self._layout_timer.start()
+
+    def _make_ambient_windows(self, show: bool = True) -> list[_OverlayBase]:
+        ambient = self._spec[0]
+        if not ambient:
+            return []
+        parts = EDGE_PARTS if ambient == "edge_glow" else ("full",)
+        made: list[_OverlayBase] = [AmbientWindow(self, s, ambient, part)
+                                    for s in effect_screens(self._config()) for part in parts]
+        if show:
+            for w in made:
+                w.show_overlay()
+        return made
 
     def _keep_on_top(self) -> None:
         for w in self._windows:
@@ -2115,6 +2886,9 @@ class OverlayManager(QObject):
         self._windows.clear()
 
     def _on_screens_changed(self, reason: str = "changed") -> None:
+        if self._finale_t0 is not None:      # no point rebuilding a 2-second ending
+            self._finale_t0 = None
+            self._target = 0.0
         if self._windows or self._want_visible:
             log.info("Screen layout changed (%s) — overlay rebuild scheduled [%s]", reason, describe_screens())
             self._destroy_windows()
@@ -2153,6 +2927,22 @@ class OverlayManager(QObject):
         self.intensity = _smoothstep(self._linear)
         self._update_ambient(now)
         hud_busy = self._update_hud(now, dt)
+
+        if self._finale_t0 is not None:
+            if now - self._finale_t0 >= FINALE_S:     # finale over: everything is already invisible
+                self._finale_t0 = None
+                self._linear = self._target = self.intensity = 0.0
+                self._timer.stop()
+                self._rebuild_timer.stop()
+                self._want_visible = False
+                self._destroy_windows()
+                self.released.emit()
+                return
+            for w in self._windows:
+                w.update()
+                w.last_paint = now
+            self._timer.setInterval(max(self.FRAME_MS, 1000 // AMBIENT_ANIM_FPS))
+            return
 
         if self._linear != self._target:           # fading: repaint everything at ~60 FPS
             for w in self._windows:

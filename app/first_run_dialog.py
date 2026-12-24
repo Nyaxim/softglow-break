@@ -12,8 +12,8 @@ from PyQt6.QtWidgets import (
 )
 
 from . import i18n
-from .config import ROTATE_DEFAULT_MODES, Config, parse_csv
-from .i18n import tr
+from .config import DEFAULT_EFFECT, EFFECT_GROUPS, EFFECTS, Config, base_color
+from .i18n import effect_label, tr
 from .paths import ASSETS_DIR
 from .settings_dialog import ToggleSwitch, _play_button
 from .theme import AURORA_GRAD_QSS, BG_GRAD_QSS, BORDER, settings_qss
@@ -55,14 +55,12 @@ class FirstRunDialog(QDialog):
     def __init__(
         self,
         config: Config,
-        grayscale_available: bool,
         autostart_enabled: bool = True,
-        preview_effect: Optional[Callable[[str, Optional[str], Optional[str]], None]] = None,
+        preview_effect: Optional[Callable[[str, Optional[str]], None]] = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._base = config
-        self._gray_ok = grayscale_available
         self._preview_effect = preview_effect
         self._open_more = False
         self._updating_lang = False
@@ -211,25 +209,26 @@ class FirstRunDialog(QDialog):
 
     # ------------------------------------------------------------ internals
     def _initial_effect_choice(self, config: Config) -> str:
-        if config.visual_mode == "audio_only":
+        if not config.visuals_enabled:
             return "audio_only"
-        pool = [m for m in parse_csv(config.rotate_effects_pool) if m in ROTATE_DEFAULT_MODES]
-        if not self._gray_ok:
-            pool = [m for m in pool if m != "grayscale"]
-        if len(pool) >= 2:
-            return _ROTATE_OPTION
-        if len(pool) == 1:
-            return pool[0]
-        return _ROTATE_OPTION
+        return _ROTATE_OPTION if config.effect_rotate else config.effect_fixed
 
     def _populate_effects(self, selected: str) -> None:
+        """Rotation of all effects, any single effect (grouped), or Audio Only."""
         self._effect.blockSignals(True)
         self._effect.clear()
+        self._effect.setMaxVisibleItems(24)
         self._effect.addItem(tr("first_run.effect_rotate"), _ROTATE_OPTION)
-        self._effect.addItem(tr("mode.edge_glow"), "edge_glow")
-        self._effect.addItem(tr("mode.warm_dim"), "warm_dim")
-        if self._gray_ok:
-            self._effect.addItem(tr("mode.grayscale"), "grayscale")
+        model = self._effect.model()
+        for group, ids in EFFECT_GROUPS:
+            self._effect.addItem(tr(f"group.{group}"), None)
+            head = model.item(self._effect.count() - 1)      # type: ignore[attr-defined]
+            head.setEnabled(False)
+            font = head.font()
+            font.setBold(True)
+            head.setFont(font)
+            for eid in ids:
+                self._effect.addItem(effect_label(eid), eid)
         self._effect.addItem(tr("mode.audio_only"), "audio_only")
         idx = self._effect.findData(selected)
         self._effect.setCurrentIndex(max(0, idx))
@@ -256,9 +255,8 @@ class FirstRunDialog(QDialog):
         choice = self._effect.currentData()
         if choice == "audio_only":
             return
-        mode = "edge_glow" if choice == _ROTATE_OPTION else str(choice)
-        style = "aurora" if mode == "edge_glow" else None
-        self._preview_effect(mode, style, self._base.overlay_color)
+        effect = DEFAULT_EFFECT if choice == _ROTATE_OPTION else str(choice)
+        self._preview_effect(effect, base_color(self._base))
 
     def accept(self) -> None:  # noqa: N802
         self._completed = True
@@ -339,25 +337,20 @@ class FirstRunDialog(QDialog):
 
     def result_config(self) -> Config:
         choice = self._effect.currentData()
-        default_pool = [m for m in ROTATE_DEFAULT_MODES if self._gray_ok or m != "grayscale"]
-        if choice == _ROTATE_OPTION:
-            visual_mode = "edge_glow"
-            effects_pool = ",".join(default_pool)
-        elif choice == "audio_only":
-            visual_mode = "audio_only"
-            effects_pool = self._base.rotate_effects_pool
-        else:
-            visual_mode = str(choice)
-            effects_pool = str(choice)
-
+        fields: dict = {}
+        if choice == "audio_only":
+            fields = dict(visuals_enabled=False)
+        elif choice == _ROTATE_OPTION:
+            fields = dict(visuals_enabled=True, effect_rotate=True, effect_skip="")
+        elif choice in EFFECTS:
+            fields = dict(visuals_enabled=True, effect_rotate=False, effect_fixed=str(choice))
         return replace(
             self._base,
+            **fields,
             language=self.selected_language(),
             first_run_done=True,
             work_minutes=float(self._work.value()),
             break_minutes=float(self._break.value()),
-            visual_mode=visual_mode,
-            rotate_effects_pool=effects_pool,
             sound_enabled=self._sound.isChecked(),
             exclude_from_capture=self._capture.isChecked(),
         ).validated()

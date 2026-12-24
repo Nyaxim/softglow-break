@@ -172,6 +172,9 @@ QWidget {{ color:{TEXT}; font-size:13px; }}
 QLabel#hint {{ color:{MUTED}; font-size:12px; }}
 QLabel#pageTitle {{ font-size:18px; font-weight:600; color:#F3F5F8; }}
 QLabel#cardTitle {{ color:#B4BAC6; font-size:11px; font-weight:600; letter-spacing:0.6px; }}
+QLabel#groupTitle {{ color:#D7DBE3; font-size:12px; font-weight:600; padding-top:4px; }}
+QPushButton#groupHead {{ background:transparent; border:none; color:#D7DBE3; font-size:12px; font-weight:600; padding:4px 0px; text-align:left; }}
+QPushButton#groupHead:hover {{ color:{ACCENT}; }}
 QFrame#card {{ background:{CARD_GRAD_QSS}; border:1px solid {BORDER}; border-radius:10px; }}
 QScrollArea, QScrollArea > QWidget > QWidget {{ background:transparent; border:none; }}
 
@@ -251,9 +254,10 @@ QScrollBar::handle:horizontal {{ background:#393F4A; border-radius:4px; min-widt
 QScrollBar::handle:horizontal:hover {{ background:#585E6B; }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
 QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background:none; width:0px; }}
+QSlider:horizontal {{ min-height:24px; }}
 QSlider::groove:horizontal {{ height:4px; background:#2A2F38; border-radius:2px; }}
 QSlider::sub-page:horizontal {{ background:{AURORA_GRAD_QSS}; border-radius:2px; }}
-QSlider::handle:horizontal {{ background:#FFF4DE; border:1px solid {ACCENT}; width:14px; margin:-6px 0; border-radius:7px; }}
+QSlider::handle:horizontal {{ background:#FFF4DE; border:1px solid {ACCENT}; width:14px; height:14px; margin:-6px 0; border-radius:7px; }}
 QSlider::handle:horizontal:hover {{ background:#FFFFFF; border-color:{ACCENT_HOVER}; }}
 QToolTip {{ background:#22262E; color:{TEXT}; border:1px solid {BORDER_WARM}; }}
 

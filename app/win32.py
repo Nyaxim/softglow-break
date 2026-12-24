@@ -1,7 +1,7 @@
 """Thin ctypes bindings for every Win32 API the app needs.
 
-Deliberately Qt-free so it can run before QApplication (DPI awareness) and inside
-the watchdog process. pywin32 is not required: everything is plain ctypes.
+Deliberately Qt-free so it can run before QApplication (DPI awareness).
+pywin32 is not required: everything is plain ctypes.
 """
 from __future__ import annotations
 

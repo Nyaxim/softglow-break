@@ -1,7 +1,8 @@
 """Softglow Break — entry point.
 
 Order of operations matters here:
-  1. Qt-free helper modes (`--watchdog`, `--reset-colors`) are dispatched first.
+  1. Retired helper switches from 0.9.0 (`--watchdog`, `--reset-colors`) exit at once,
+     so an old installer/uninstaller calling them never starts a second app.
   2. Per-Monitor DPI Awareness v2 is set BEFORE QApplication is created.
   3. Only then is the Qt application module imported and started.
 """
@@ -16,15 +17,9 @@ def main() -> int:
         print("Softglow Break supports Windows 10 (2004+) / Windows 11 only.")
         return 1
 
-    # 1) Helper modes: no Qt, no DPI calls, no single-instance mutex.
-    if len(sys.argv) >= 2 and sys.argv[1] == "--watchdog":
-        from app.watchdog import run_watchdog
-
-        return run_watchdog(sys.argv[2:])
-    if len(sys.argv) >= 2 and sys.argv[1] == "--reset-colors":
-        from app.cli import reset_colors
-
-        return reset_colors(sys.argv[2:])
+    # 1) Retired helper modes (grayscale crash recovery was removed in 0.9.1).
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--watchdog", "--reset-colors"):
+        return 0
 
     # 2) DPI awareness must be set before any Qt GUI object exists.
     from app import win32

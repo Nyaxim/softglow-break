@@ -3,7 +3,7 @@
 ;
 ; Updating: run a newer Setup over an existing install. The same AppId makes Inno Setup
 ; reuse the folder, Start-menu entry and the tasks chosen last time. Before copying,
-; the running app (and its watchdog) is stopped and the old program files are removed,
+; the running app (and the 0.9.0 watchdog helper) is stopped and the old program files are removed,
 ; so no stale DLLs from the previous build remain. Settings in %APPDATA%\SoftglowBreak
 ; are never touched.
 
@@ -89,8 +89,6 @@ Type: filesandordirs; Name: "{localappdata}\SoftglowBreak"
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM {#AppExe} /F"; Flags: runhidden; RunOnceId: "StopApp"
-; Restore screen colors before [UninstallDelete] removes grayscale_active.flag.
-Filename: "{app}\{#AppExe}"; Parameters: "--reset-colors --if-flagged --silent"; Flags: runhidden; RunOnceId: "ResetColors"
 ; Remove autostart even if it was enabled from inside the app.
 Filename: "{sys}\reg.exe"; Parameters: "delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v SoftglowBreak /f"; \
     Flags: runhidden; RunOnceId: "RemoveAutostart"
@@ -151,8 +149,7 @@ begin
     end;
 end;
 
-// Stop the running app (main process + watchdog share the exe name) before files are
-// replaced, and restore screen colors immediately if a grayscale break was active.
+// Stop the running app before files are replaced.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -160,9 +157,5 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#AppExe} /F', '', SW_HIDE,
        ewWaitUntilTerminated, ResultCode);
   Sleep(700);
-  if FileExists(ExpandConstant('{app}\{#AppExe}')) and
-     FileExists(ExpandConstant('{localappdata}\SoftglowBreak\grayscale_active.flag')) then
-    Exec(ExpandConstant('{app}\{#AppExe}'), '--reset-colors --if-flagged --silent', '', SW_HIDE,
-         ewWaitUntilTerminated, ResultCode);
   Result := '';
 end;
