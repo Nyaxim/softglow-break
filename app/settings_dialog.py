@@ -28,7 +28,7 @@ from . import __version__
 from .audio import MAX_VOLUME, sound_choices
 from .config import (
     AMBIENT_STYLES, CALM_SOUND_IDS, DEFAULT_COLORS, EFFECT_GROUPS, HUD_CORNERS, MAX_EDGE_DEPTH,
-    ROTATION_PERIODS, WARNING_PRESETS, Config, join_csv, parse_csv,
+    ROTATION_PERIODS, WARNING_PRESETS, Config, all_colors, join_csv, parse_csv,
 )
 from .i18n import LANGUAGE_NAMES, LANGUAGES, corner_label, effect_label, tr
 from .icons import start_icon
@@ -754,7 +754,9 @@ class SettingsDialog(QDialog):
         # How often every rotation switches (effects, colors, panel corners, sounds)
         self.rotation_period = _combo([(tr(f"rot.period.{p}"), p) for p in ROTATION_PERIODS])
         rotation_card = _Card(tr("card.rotation"))
+        self._rotation_status = _badge()
         rotation_card.row(tr("rot.period"), self.rotation_period)
+        rotation_card.row(None, self._rotation_status)
         rotation_card.row(None, _hint(tr("rot.period_hint")))
         self._rotation_card = rotation_card
 
@@ -931,12 +933,12 @@ class SettingsDialog(QDialog):
         # ============================ Assemble ==============================
         pages = [
             (tr("nav.breaks"), [schedule, micro, away, calls, hours]),                  # 0
+            (tr("nav.panel"), [counter, bar, warn, screens_card]),                      # 1
             (tr("nav.effects"), [visuals_card, effect_card, edge_card, dim_card,
-                                 colors_card, rotation_card]),                          # 1
-            (tr("nav.panel"), [counter, bar, warn, screens_card]),                      # 2
+                                 colors_card]),                                         # 2
             (tr("nav.sound"), [sound_master_card, self._sounds_start_card,
                                self._sounds_end_card, vol_card]),                       # 3
-            (tr("nav.general"), [general, updates, hk, privacy]),                       # 4
+            (tr("nav.general"), [general, rotation_card, updates, hk, privacy]),        # 4
         ]
         self._nav = QListWidget(objectName="nav")
         self._nav.setFixedWidth(170)
@@ -977,6 +979,10 @@ class SettingsDialog(QDialog):
         for w in self.findChildren((QComboBox, QAbstractSpinBox, QSlider)):
             w.installEventFilter(self._wheel_guard)
             w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        for combo in self.findChildren(QComboBox):
+            # Long item texts (screen names, effect names) must not widen the page.
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(14)
         self._loading = False
         self._load(cfg)
 
@@ -1047,6 +1053,11 @@ class SettingsDialog(QDialog):
 
     def _picked(self, boxes: dict[str, QCheckBox]) -> list[str]:
         return [k for k, cb in boxes.items() if cb.isChecked()]
+
+    @staticmethod
+    def _unpicked(boxes: dict[str, QCheckBox]) -> list[str]:
+        """Config stores what is switched OFF (new items join the rotation by themselves)."""
+        return [k for k, cb in boxes.items() if not cb.isChecked()]
 
     def _effect_choices(self) -> list[str]:
         """Effects the current dialog state would use."""
@@ -1209,8 +1220,14 @@ class SettingsDialog(QDialog):
         self._vol_card.setEnabled(snd_on)
 
         # One period for every rotation, shown while anything rotates.
-        self._rotation_card.setVisible(
-            ((not audio) and (rot_e or rot_c)) or (corner_used and rot_k) or (snd_on and rot_s))
+        rotating = [name for name, on in (
+            ("rot.what.effects", (not audio) and rot_e),
+            ("rot.what.colors", ((not audio) or bar_on or counter_on or warn_on) and rot_c),
+            ("rot.what.corners", corner_used and rot_k),
+            ("rot.what.sounds", snd_on and rot_s)) if on]
+        self._rotation_status.setText(
+            tr("rot.now", what=", ".join(tr(k) for k in rotating)) if rotating else tr("rot.none"))
+        self.rotation_period.setEnabled(bool(rotating))
 
         # --- breaks / general pages
         self._hk.show_row(self.pause_minutes, self.hk_pause_on.isChecked())
@@ -1306,20 +1323,20 @@ class SettingsDialog(QDialog):
             visuals_enabled=self.visuals_toggle.isChecked(),
             effect_rotate=self.effect_rotate.isChecked(),
             effect_fixed=self.effect_fixed.currentData() or prev.effect_fixed,
-            effect_pool=join_csv(self._picked(self._effect_boxes)),
+            effect_skip=join_csv(self._unpicked(self._effect_boxes)),
             color_rotate=self.color_rotate.isChecked(),
             color_fixed=(self.color_fixed.currentData() or prev.color_fixed).upper(),
-            color_pool=join_csv(self._picked(self._color_boxes)),
+            color_skip=join_csv(self._unpicked(self._color_boxes)),
             colors_custom=join_csv(self._colors_custom),
             corner_rotate=self.corner_rotate.isChecked(),
             corner_fixed=self.corner_fixed.currentData() or prev.corner_fixed,
-            corner_pool=join_csv(self._picked(self._corner_boxes)),
+            corner_skip=join_csv(self._unpicked(self._corner_boxes)),
             rotation_period=self.rotation_period.currentData(),
             sound_rotate=self.sound_rotate.isChecked(),
             sound_start_fixed=self._snd_start.fixed.currentData() or prev.sound_start_fixed,
             sound_end_fixed=self._snd_end.fixed.currentData() or prev.sound_end_fixed,
-            sound_start_pool=join_csv(self._picked(self._snd_start.boxes)),
-            sound_end_pool=join_csv(self._picked(self._snd_end.boxes)),
+            sound_start_skip=join_csv(self._unpicked(self._snd_start.boxes)),
+            sound_end_skip=join_csv(self._unpicked(self._snd_end.boxes)),
         )
 
     def _draft_config(self) -> Config:
@@ -1432,13 +1449,14 @@ class SettingsDialog(QDialog):
             self.visuals_toggle.setChecked(c.visuals_enabled)
             self.effect_rotate.setChecked(c.effect_rotate)
             self._set_combo(self.effect_fixed, c.effect_fixed)
-            saved_effects = set(parse_csv(c.effect_pool))
+            skipped = set(parse_csv(c.effect_skip))
             for eid, cb in self._effect_boxes.items():
-                cb.setChecked(eid in saved_effects)
+                cb.setChecked(eid not in skipped)
             self._set_combo(self.rotation_period, c.rotation_period)
             self.color_rotate.setChecked(c.color_rotate)
             self._colors_custom = [col.upper() for col in parse_csv(c.colors_custom)]
-            self._rebuild_colors({col.upper() for col in parse_csv(c.color_pool)}, c.color_fixed)
+            skipped = set(parse_csv(c.color_skip))
+            self._rebuild_colors({col for col in all_colors(c) if col not in skipped}, c.color_fixed)
 
             self.overlay_opacity.set_fraction(c.overlay_opacity)
             self.edge_depth.set_int(c.edge_depth)
@@ -1453,21 +1471,21 @@ class SettingsDialog(QDialog):
             self.show_counter.setChecked(c.show_countdown)
             self.corner_rotate.setChecked(c.corner_rotate)
             self._set_combo(self.corner_fixed, c.corner_fixed)
-            saved_corners = set(parse_csv(c.corner_pool))
+            skipped = set(parse_csv(c.corner_skip))
             for corner, cb in self._corner_boxes.items():
-                cb.setChecked(corner in saved_corners)
+                cb.setChecked(corner not in skipped)
             self.show_since_break.setChecked(c.show_since_break)
             self.hud_audio.setChecked(c.hud_in_audio_only)
             self.countdown_clickable.setChecked(c.countdown_clickable)
 
             self.sound_toggle.setChecked(c.sound_enabled)
             self.sound_rotate.setChecked(c.sound_rotate)
-            for ns, fixed, pool in ((self._snd_start, c.sound_start_fixed, c.sound_start_pool),
-                                    (self._snd_end, c.sound_end_fixed, c.sound_end_pool)):
+            for ns, fixed, skip in ((self._snd_start, c.sound_start_fixed, c.sound_start_skip),
+                                    (self._snd_end, c.sound_end_fixed, c.sound_end_skip)):
                 self._set_combo(ns.fixed, fixed)
-                saved = set(parse_csv(pool))
+                skipped = set(parse_csv(skip))
                 for sid, cb in ns.boxes.items():
-                    cb.setChecked(sid in saved)
+                    cb.setChecked(sid not in skipped)
             self.custom_start_path.setText(c.custom_sound_path)
             self.custom_end_path.setText(c.custom_sound_end_path)
             self.volume.set_int(c.sound_volume)
@@ -1519,17 +1537,17 @@ class SettingsDialog(QDialog):
         audio_only = not self.visuals_toggle.isChecked()
         if not audio_only:
             if self.effect_rotate.isChecked() and not self._picked(self._effect_boxes):
-                self._go_to(1, self._effect_card)
+                self._go_to(2, self._effect_card)
                 QMessageBox.warning(self, tr("val.invalid_value"), tr("val.rot_effects"))
                 return
         if self._colors_card.isVisible() and self.color_rotate.isChecked() and not self._picked(self._color_boxes):
-            self._go_to(1, self._colors_card)
+            self._go_to(2, self._colors_card)
             QMessageBox.warning(self, tr("val.invalid_value"), tr("val.rot_colors"))
             return
         hud_shown = not audio_only or self.hud_audio.isChecked()
         if (hud_shown and (self.show_counter.isChecked() or self.show_bar.isChecked())
                 and self.corner_rotate.isChecked() and not self._picked(self._corner_boxes)):
-            self._go_to(2, self._counter)
+            self._go_to(1, self._counter)
             QMessageBox.warning(self, tr("val.invalid_value"), tr("val.corners_empty"))
             return
 

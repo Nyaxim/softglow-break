@@ -16,7 +16,7 @@ from .keys import normalize_hotkey
 
 log = logging.getLogger(__name__)
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
 
 ROTATION_PERIODS = ("break", "session", "day", "week")
 # Synthesized sounds. The calm ones (second line) are the default rotation.
@@ -127,19 +127,21 @@ class Config:
     micro_color: str = "#B48CFF"
 
     # Visuals. Every choice below works the same way: `*_rotate` on = alternate
-    # between the ticked `*_pool` items, off = always `*_fixed`. A pool is kept when
-    # rotation is switched off, so switching it back on restores the old ticks.
+    # between all items except the ones in `*_skip`, off = always `*_fixed`.
+    # Storing what is switched OFF means a newly added effect, color or sound joins
+    # the rotation automatically, and a removed one simply disappears — no config
+    # migration needed. The skip list is kept while rotation is off.
     visuals_enabled: bool = True          # off = Audio Only
     effect_rotate: bool = True
     effect_fixed: str = DEFAULT_EFFECT
-    effect_pool: str = ",".join(EFFECTS)
+    effect_skip: str = ""
     color_rotate: bool = True
     color_fixed: str = "#FFB347"
-    color_pool: str = ",".join(DEFAULT_COLORS)
+    color_skip: str = ""
     colors_custom: str = ""               # extra user-added #RRGGBB colors
-    corner_rotate: bool = True            # where the break panel appears
+    corner_rotate: bool = True            # where the break control panel appears
     corner_fixed: str = "bottom_right"
-    corner_pool: str = ",".join(HUD_CORNERS)
+    corner_skip: str = ""
     rotation_period: str = "break"        # "break" | "session" | "day" | "week"
 
     overlay_opacity: float = 0.25
@@ -163,7 +165,7 @@ class Config:
     # Multi-monitor: where the bar + panel go ("primary", "cursor" = the screen with
     # the mouse when the break starts, or a QScreen name), and whether the effect
     # covers all screens or only that one.
-    hud_screen: str = "primary"
+    hud_screen: str = "cursor"
     effect_screens: str = "all"        # "all" | "hud"
     # Hovering the panel reveals "+N min" / "Skip". Over fullscreen apps the cursor
     # has to rest on it a little longer (no accidental clicks in games).
@@ -176,8 +178,8 @@ class Config:
     sound_rotate: bool = True
     sound_start_fixed: str = "singing_bowl"
     sound_end_fixed: str = "singing_bowl"
-    sound_start_pool: str = ",".join(CALM_SOUND_IDS)
-    sound_end_pool: str = ",".join(CALM_SOUND_IDS)
+    sound_start_skip: str = "custom"      # "custom" needs a file, so it is off by default
+    sound_end_skip: str = "custom"
     custom_sound_path: str = ""           # start
     custom_sound_end_path: str = ""
     sound_volume: int = 60                # 0–100; 100 = the loudest clean level
@@ -242,12 +244,12 @@ class Config:
         corner_fixed = self.corner_fixed if self.corner_fixed in HUD_CORNERS else d.corner_fixed
         start_fixed = self.sound_start_fixed if _valid_sound(self.sound_start_fixed) else d.sound_start_fixed
         end_fixed = self.sound_end_fixed if _valid_sound(self.sound_end_fixed) else d.sound_end_fixed
-        # An empty pool falls back to the fixed item, so rotation always has something.
-        effect_pool = [e for e in parse_csv(self.effect_pool) if e in EFFECTS] or [effect_fixed]
-        color_pool = [c.upper() for c in parse_csv(self.color_pool) if _HEX_COLOR.match(c)] or [color_fixed]
-        corner_pool = [c for c in parse_csv(self.corner_pool) if c in HUD_CORNERS] or [corner_fixed]
-        start_pool = [x for x in parse_csv(self.sound_start_pool) if _valid_sound(x)] or [start_fixed]
-        end_pool = [x for x in parse_csv(self.sound_end_pool) if _valid_sound(x)] or [end_fixed]
+        # Unknown ids (e.g. an effect removed in a later version) are dropped silently.
+        effect_skip = [e for e in parse_csv(self.effect_skip) if e in EFFECTS]
+        color_skip = [c.upper() for c in parse_csv(self.color_skip) if _HEX_COLOR.match(c)]
+        corner_skip = [c for c in parse_csv(self.corner_skip) if c in HUD_CORNERS]
+        start_skip = [x for x in parse_csv(self.sound_start_skip) if _valid_sound(x)]
+        end_skip = [x for x in parse_csv(self.sound_end_skip) if _valid_sound(x)]
         work_minutes = _clamp(self.work_minutes, 1, 480)
         return replace(
             self,
@@ -257,16 +259,16 @@ class Config:
             break_minutes=_clamp(self.break_minutes, 0.25, 120),
             idle_reset_minutes=_clamp(self.idle_reset_minutes, 1, 240),
             effect_fixed=effect_fixed,
-            effect_pool=join_csv(effect_pool),
+            effect_skip=join_csv(effect_skip),
             color_fixed=color_fixed,
-            color_pool=join_csv(color_pool),
+            color_skip=join_csv(color_skip),
             colors_custom=join_csv(custom_colors),
             corner_fixed=corner_fixed,
-            corner_pool=join_csv(corner_pool),
+            corner_skip=join_csv(corner_skip),
             sound_start_fixed=start_fixed,
             sound_end_fixed=end_fixed,
-            sound_start_pool=join_csv(start_pool),
-            sound_end_pool=join_csv(end_pool),
+            sound_start_skip=join_csv(start_skip),
+            sound_end_skip=join_csv(end_skip),
             overlay_opacity=_clamp(self.overlay_opacity, 0.05, 0.8),
             edge_depth=int(_clamp(self.edge_depth, 4, MAX_EDGE_DEPTH)),
             bar_opacity=_clamp(self.bar_opacity, 0.1, 1.0),
@@ -309,33 +311,43 @@ def effect_mode(effect_id: str) -> str:
     return "warm_dim" if effect_id == "warm_dim" else "edge_glow"
 
 
+def all_colors(cfg: Config) -> list[str]:
+    """Built-in accent colors + the user's own, upper-case, without duplicates."""
+    return list(dict.fromkeys([c.upper() for c in DEFAULT_COLORS] + parse_csv(cfg.colors_custom)))
+
+
 def effect_choices(cfg: Config) -> list[str]:
     """Effects the next break may use (empty in Audio Only)."""
     if not cfg.visuals_enabled:
         return []
     if not cfg.effect_rotate:
         return [cfg.effect_fixed]
-    return [e for e in parse_csv(cfg.effect_pool) if e in EFFECTS] or [cfg.effect_fixed]
+    skip = set(parse_csv(cfg.effect_skip))
+    return [e for e in EFFECTS if e not in skip] or [cfg.effect_fixed]
 
 
 def color_choices(cfg: Config) -> list[str]:
     if not cfg.color_rotate:
         return [cfg.color_fixed]
-    return parse_csv(cfg.color_pool) or [cfg.color_fixed]
+    skip = set(parse_csv(cfg.color_skip))
+    return [c for c in all_colors(cfg) if c not in skip] or [cfg.color_fixed]
 
 
 def corner_choices(cfg: Config) -> list[str]:
     if not cfg.corner_rotate:
         return [cfg.corner_fixed]
-    return [c for c in parse_csv(cfg.corner_pool) if c in HUD_CORNERS] or [cfg.corner_fixed]
+    skip = set(parse_csv(cfg.corner_skip))
+    return [c for c in HUD_CORNERS if c not in skip] or [cfg.corner_fixed]
 
 
-def sound_list(cfg: Config, kind: str) -> list[str]:
-    """Sounds for the start / end of a break (rotation pool or the fixed one)."""
+def sound_list(cfg: Config, kind: str, available: Optional[list[str]] = None) -> list[str]:
+    """Sounds for the start / end of a break (rotation or the fixed one).
+    `available` = every sound that exists now (built-ins, bundled files, "custom")."""
     fixed = cfg.sound_start_fixed if kind == "start" else cfg.sound_end_fixed
     if not cfg.sound_rotate:
         return [fixed]
-    return parse_csv(cfg.sound_start_pool if kind == "start" else cfg.sound_end_pool) or [fixed]
+    skip = set(parse_csv(cfg.sound_start_skip if kind == "start" else cfg.sound_end_skip))
+    return [s for s in (available or list(SOUND_IDS)) if s not in skip] or [fixed]
 
 
 def base_color(cfg: Config) -> str:
@@ -427,20 +439,32 @@ def _coerce(value: Any, target: type) -> Any:
     raise TypeError(target)
 
 
+def _skip_from_pool(raw: dict, pool_key: str, skip_key: str, universe: list[str]) -> None:
+    if pool_key in raw:
+        picked = set(parse_csv(str(raw.pop(pool_key))))
+        raw[skip_key] = join_csv([x for x in universe if x not in picked])
+
+
 def _migrate(raw: dict) -> bool:
-    """Upgrade an older config dict in place, one `if version < N:` step per format
+    """Upgrade an older config dict in place, one `if version == N:` step per format
     change. Returns False when there is no upgrade path: the caller then starts over
     with factory defaults (the old file is kept as config.json.old).
 
-    Versions before 2 (0.9.0 and the early 0.9.1 test builds) are not migrated.
+    Only changes of the format need a step (a field renamed or its meaning changed).
+    Adding or removing an effect, color or sound does not: skip lists simply ignore
+    ids they do not know. Versions before 2 are not migrated.
     """
     version = raw.get("config_version")
-    if version == CONFIG_VERSION:
-        return True
-    # Future steps go here, e.g.:
-    # if version == 2:
-    #     ...; raw["config_version"] = version = 3
-    return False
+    if version == 2:
+        # 2 → 3: "ticked" pools became "switched off" skip lists.
+        _skip_from_pool(raw, "effect_pool", "effect_skip", list(EFFECTS))
+        _skip_from_pool(raw, "corner_pool", "corner_skip", list(HUD_CORNERS))
+        colors = [c.upper() for c in DEFAULT_COLORS] + [c.upper() for c in parse_csv(str(raw.get("colors_custom", "")))]
+        _skip_from_pool(raw, "color_pool", "color_skip", colors)
+        _skip_from_pool(raw, "sound_start_pool", "sound_start_skip", list(SOUND_IDS))
+        _skip_from_pool(raw, "sound_end_pool", "sound_end_skip", list(SOUND_IDS))
+        raw["config_version"] = version = 3
+    return version == CONFIG_VERSION
 
 
 class ConfigStore:

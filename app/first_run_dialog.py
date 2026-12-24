@@ -341,7 +341,7 @@ class FirstRunDialog(QDialog):
         if choice == "audio_only":
             fields = dict(visuals_enabled=False)
         elif choice == _ROTATE_OPTION:
-            fields = dict(visuals_enabled=True, effect_rotate=True, effect_pool=",".join(EFFECTS))
+            fields = dict(visuals_enabled=True, effect_rotate=True, effect_skip="")
         elif choice in EFFECTS:
             fields = dict(visuals_enabled=True, effect_rotate=False, effect_fixed=str(choice))
         return replace(

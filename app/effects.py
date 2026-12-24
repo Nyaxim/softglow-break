@@ -360,11 +360,11 @@ class EffectController(QObject):
 
     @staticmethod
     def _rotation_signature(cfg: Config) -> tuple:
-        return (cfg.visuals_enabled, cfg.effect_rotate, cfg.effect_fixed, cfg.effect_pool,
-                cfg.color_rotate, cfg.color_fixed, cfg.color_pool,
-                cfg.corner_rotate, cfg.corner_fixed, cfg.corner_pool,
+        return (cfg.visuals_enabled, cfg.effect_rotate, cfg.effect_fixed, cfg.effect_skip,
+                cfg.color_rotate, cfg.color_fixed, cfg.color_skip, cfg.colors_custom,
+                cfg.corner_rotate, cfg.corner_fixed, cfg.corner_skip,
                 cfg.sound_rotate, cfg.sound_start_fixed, cfg.sound_end_fixed,
-                cfg.sound_start_pool, cfg.sound_end_pool, cfg.rotation_period)
+                cfg.sound_start_skip, cfg.sound_end_skip, cfg.rotation_period)
 
     def _effective_mode(self) -> str:
         if self._active_effect is None:
@@ -387,9 +387,9 @@ class EffectController(QObject):
 
     def _sound_pool(self, cfg: Config, kind: str) -> list[str]:
         """Usable sounds of the current choice ("custom" only with a file)."""
-        available = {sid for sid, _label in sound_choices()}
+        available = [sid for sid, _label in sound_choices()]
         custom_path = cfg.custom_sound_path if kind == "start" else cfg.custom_sound_end_path
-        pool = [sid for sid in sound_list(cfg, kind)
+        pool = [sid for sid in sound_list(cfg, kind, available)
                 if sid in available and (sid != "custom" or custom_path)]
         return pool or ["singing_bowl"]
 
