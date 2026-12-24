@@ -172,6 +172,7 @@ QWidget {{ color:{TEXT}; font-size:13px; }}
 QLabel#hint {{ color:{MUTED}; font-size:12px; }}
 QLabel#pageTitle {{ font-size:18px; font-weight:600; color:#F3F5F8; }}
 QLabel#cardTitle {{ color:#B4BAC6; font-size:11px; font-weight:600; letter-spacing:0.6px; }}
+QLabel#groupTitle {{ color:#D7DBE3; font-size:12px; font-weight:600; padding-top:4px; }}
 QFrame#card {{ background:{CARD_GRAD_QSS}; border:1px solid {BORDER}; border-radius:10px; }}
 QScrollArea, QScrollArea > QWidget > QWidget {{ background:transparent; border:none; }}
 

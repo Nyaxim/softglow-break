@@ -14,10 +14,8 @@ from .audio import ChimePlayer, sound_choices
 from .config import (
     BUILTIN_SOUND_IDS, EDGE_STYLES, HUD_CORNERS, Config, active_effect_tokens, hud_layers, parse_csv,
 )
-from .grayscale import GrayscaleController
-from .i18n import tr
 from .overlays import OverlayManager, PostponeToast, WarningOverlay
-from .paths import CACHE_DIR, GRAYSCALE_FLAG
+from .paths import CACHE_DIR
 
 log = logging.getLogger(__name__)
 
@@ -29,31 +27,43 @@ def _pick_other(pool: list[str] | tuple[str, ...], prev: Optional[str]) -> str:
     return random.choice(choices or pool)
 
 
-def _pick_seeded(pool: list[str] | tuple[str, ...], key: str, slot: str,
-                 prev_key: Optional[str] = None) -> str:
-    """Deterministic pick for daily/weekly rotation (consistent across restarts)."""
-    if len(pool) <= 1:
+def _seeded_order(pool: list[str] | tuple[str, ...], slot: str, block: int) -> list[str]:
+    """Deterministic shuffle of `pool` for one block of len(pool) periods."""
+    digest = hashlib.sha1(f"{slot}:{block}:{','.join(pool)}".encode("utf-8")).digest()
+    order = list(pool)
+    random.Random(int.from_bytes(digest[:8], "little")).shuffle(order)
+    return order
+
+
+def _pick_seeded(pool: list[str] | tuple[str, ...], slot: str, index: int) -> str:
+    """Deterministic pick for the `index`-th day/week (consistent across restarts).
+
+    Every item is used once per block of len(pool) periods, in a shuffled order, and
+    two consecutive periods never get the same item — also across block borders.
+    """
+    n = len(pool)
+    if n <= 1:
         return pool[0]
-    def _idx(k: str, count: int) -> int:
-        digest = hashlib.sha1(f"{slot}:{k}".encode("utf-8")).digest()
-        return int.from_bytes(digest[:4], "little") % count
-    if prev_key is not None:
-        prev_item = pool[_idx(prev_key, len(pool))]
-        candidates = [item for item in pool if item != prev_item]
-        if candidates:
-            return candidates[_idx(key, len(candidates))]
-    return pool[_idx(key, len(pool))]
+    if n == 2:
+        # Plain alternation; the slot only decides which item starts.
+        start = hashlib.sha1(slot.encode("utf-8")).digest()[0] % 2
+        return pool[(index + start) % 2]
+    block, pos = divmod(index, n)
+    order = _seeded_order(pool, slot, block)
+    # Block starts must differ from the previous block's end. Swapping the first two
+    # items only touches positions 0 and 1, never the last one (n >= 3), so the
+    # previous block's last item is stable and this check is never recursive.
+    if order[0] == _seeded_order(pool, slot, block - 1)[-1]:
+        order[0], order[1] = order[1], order[0]
+    return order[pos]
 
 
-def _period_keys(period: str, today: Optional[_dt.date] = None) -> tuple[str, Optional[str]]:
+def _period_index(period: str, today: Optional[_dt.date] = None) -> int:
+    """Running number of the current day or ISO week (Monday-based)."""
     d = today or _dt.date.today()
-    if period == "day":
-        return d.isoformat(), (d - _dt.timedelta(days=1)).isoformat()
     if period == "week":
-        iso = d.isocalendar()
-        prev = (d - _dt.timedelta(days=7)).isocalendar()
-        return f"{iso.year}-W{iso.week:02d}", f"{prev.year}-W{prev.week:02d}"
-    return "", None
+        return (d.toordinal() - d.weekday()) // 7
+    return d.toordinal()
 
 
 class EffectController(QObject):
@@ -64,7 +74,11 @@ class EffectController(QObject):
 
     def __init__(self, config_provider: Callable[[], Config], parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._config = config_provider
+        self._live_config = config_provider
+        # Previews from an open Settings dialog show its unsaved values: while one
+        # runs, every overlay reads this draft instead of the saved config.
+        self._preview_cfg: Optional[Config] = None
+        self._config = self._current_config
         self._active_mode: Optional[str] = None
         self._active_color: Optional[str] = None
         self._active_style: Optional[str] = None
@@ -80,7 +94,7 @@ class EffectController(QObject):
         self._since_break_s = 0.0
         self._skipped_streak = 0
         self._overlays = OverlayManager(
-            config_provider,
+            self._config,
             self._progress,
             self._remaining,
             self,
@@ -92,11 +106,10 @@ class EffectController(QObject):
         self._overlays.end_requested.connect(self.end_requested)
         self._overlays.released.connect(self.released)
         self._overlays.postpone_requested.connect(self.postpone_requested)
-        self._warning = WarningOverlay(config_provider, self)
-        self._micro = WarningOverlay(config_provider, self)    # short breaks: own color
-        self._toast = PostponeToast(config_provider, self)
+        self._warning = WarningOverlay(self._config, self)
+        self._micro = WarningOverlay(self._config, self)    # short breaks: own color
+        self._toast = PostponeToast(self._config, self)
         self._in_meeting = False
-        self._gray = GrayscaleController(GRAYSCALE_FLAG, self)
         self._chime = ChimePlayer(CACHE_DIR, self)
         self._chime.error.connect(self.warning)
         self._active = False
@@ -109,6 +122,7 @@ class EffectController(QObject):
         self._test_timer = QTimer(self)
         self._test_timer.setSingleShot(True)
         self._test_timer.timeout.connect(lambda: self.end_break(play_sound=not self._test_silent))
+        self._overlays.released.connect(self._on_overlays_released)
         self._warning_preview_timer = QTimer(self)
         self._warning_preview_timer.setSingleShot(True)
         self._warning_preview_timer.timeout.connect(self._end_warning_preview)
@@ -116,9 +130,20 @@ class EffectController(QObject):
         self._prepare_sounds(config_provider())
 
     # ----------------------------------------------------------------- public
-    @property
-    def grayscale_available(self) -> bool:
-        return self._gray.available
+    def _current_config(self) -> Config:
+        return self._preview_cfg if self._preview_cfg is not None else self._live_config()
+
+    def _set_preview_config(self, cfg: Optional[Config]) -> None:
+        if cfg is self._preview_cfg:
+            return
+        self._preview_cfg = cfg
+        self._overlays.refresh()
+        self._warning.refresh()
+
+    def _on_overlays_released(self) -> None:
+        # The preview faded out completely: go back to the saved settings.
+        if not self._active and not self._warning_preview_timer.isActive():
+            self._set_preview_config(None)
 
     @property
     def test_active(self) -> bool:
@@ -127,8 +152,10 @@ class EffectController(QObject):
     def set_warning(self, on: bool) -> None:
         """Pre-break corners. Pre-picks the upcoming break rotation so the warning
         brackets share the exact accent color of the break that follows."""
-        if on and not self._active and self._config().visual_mode != "audio_only":
-            self._warning_preview_timer.stop()
+        if on and not self._active and self._live_config().visual_mode != "audio_only":
+            if self._warning_preview_timer.isActive():
+                self._warning_preview_timer.stop()
+                self._set_preview_config(None)
             if self._pending_rotation is None:
                 self._pending_rotation = self._compute_rotation(self._config())
             color = self._pending_rotation.get("color") or self._config().overlay_color
@@ -138,10 +165,14 @@ class EffectController(QObject):
             self._pending_rotation = None
             self._warning.hide()
 
-    def preview_warning(self, duration_s: float = 4.0) -> None:
-        """Show a short silent preview of the pre-break warning brackets."""
+    def preview_warning(self, duration_s: float = 4.0, *, cfg: Optional[Config] = None) -> None:
+        """Show a short silent preview of the pre-break warning brackets.
+        `cfg` = unsaved values from the Settings dialog (None = saved settings)."""
         if self._active and not self._test:
             return
+        if self._pending_rotation is not None:
+            return   # a real warning is on screen right now
+        self._set_preview_config(cfg)
         cfg = self._config()
         if cfg.visual_mode == "audio_only":
             return
@@ -170,6 +201,8 @@ class EffectController(QObject):
     def _end_warning_preview(self) -> None:
         if self._pending_rotation is None:
             self._warning.hide()
+        if not self._active:
+            self._set_preview_config(None)
 
     def set_in_meeting(self, in_meeting: bool) -> None:
         self._in_meeting = in_meeting
@@ -193,6 +226,7 @@ class EffectController(QObject):
     def start_break(self, duration_s: float, *, test: bool = False) -> None:
         self._micro.hide_immediately()
         self._warning_preview_timer.stop()
+        self._set_preview_config(None)   # breaks and tray tests use the saved settings
         self._prepare_break_rotation(test=test)
         mode = self._effective_mode()
         if mode == "edge_glow":
@@ -240,10 +274,14 @@ class EffectController(QObject):
         style: Optional[str] = None,
         color: Optional[str] = None,
         duration_s: float = 5.0,
+        *,
+        cfg: Optional[Config] = None,
     ) -> None:
-        """Show a short visual-only preview of a specific effect/style/color."""
+        """Show a short visual-only preview of a specific effect/style/color.
+        `cfg` = unsaved values from the Settings dialog (None = saved settings)."""
         if self._active and not self._test:
             return
+        self._set_preview_config(cfg)
         self._micro.hide_immediately()
         self._warning_preview_timer.stop()
         self._pending_rotation = None
@@ -267,7 +305,10 @@ class EffectController(QObject):
         self._start_visuals()
 
     def on_config_changed(self) -> None:
+        self._set_preview_config(None)   # saved settings win over a running preview
         cfg = self._config()
+        if self._signature is not None and self._signature_for(cfg) != self._signature:
+            self._session_picks.clear()   # before visuals restart and store a new signature
         if cfg.visual_mode == "audio_only":
             self._active_mode = self._active_style = None
         if self._active and self._signature_for(cfg) != self._signature:
@@ -292,14 +333,8 @@ class EffectController(QObject):
             self._micro.refresh()
             if self._micro.visible:
                 self._micro.set_color(cfg.micro_color)
-        if self._signature is not None and self._signature_for(cfg) != self._signature:
-            self._session_picks.clear()
         if cfg.sound_enabled:
             self._prepare_sounds(cfg)
-
-    def restore_colors(self) -> bool:
-        """Tray command: force the screen back to full color."""
-        return self._gray.force_restore()
 
     def emergency_reset(self) -> None:
         """Called from the exception hook: get the screen back to normal NOW."""
@@ -311,7 +346,7 @@ class EffectController(QObject):
         self._warning.hide_immediately()
         self._micro.hide_immediately()
         self._toast.hide_immediately()
-        self._gray.restore_immediately()
+        self._preview_cfg = None
 
     def shutdown(self) -> None:
         self.emergency_reset()
@@ -362,8 +397,7 @@ class EffectController(QObject):
             self._session_picks[slot] = picked
             return picked
         if period in ("day", "week"):
-            key, prev_key = _period_keys(period)
-            return _pick_seeded(pool, key, slot, prev_key)
+            return _pick_seeded(pool, f"{period}:{slot}", _period_index(period))
         return _pick_other(pool, last)
 
     def _compute_rotation(self, cfg: Config) -> dict:
@@ -375,7 +409,7 @@ class EffectController(QObject):
         }
         period = cfg.rotation_period
         if cfg.visual_mode != "audio_only":
-            tokens = active_effect_tokens(cfg, self._gray.available)
+            tokens = active_effect_tokens(cfg)
             if tokens:
                 token = self._pick_for_period(period, "effect", tokens, self._last_effect)
                 if token.startswith("edge_glow:"):
@@ -438,19 +472,7 @@ class EffectController(QObject):
         cfg = self._config()
         mode = self._effective_mode()
         self._signature = self._signature_for(cfg)
-        if mode == "grayscale":
-            if cfg.grayscale_mode == "pulse":
-                ok = self._gray.pulse(cfg.grayscale_pulse_seconds, cfg.fade_ms)
-            else:
-                ok = self._gray.fade_to(1.0, cfg.fade_ms)
-            if not ok:
-                log.warning("Grayscale could not start: %s", self._gray.last_error)
-                if self._gray.available and self._gray.last_error not in ("", "MagInitialize failed"):
-                    self.warning.emit(tr("warn.gray_flag", err=self._gray.last_error))
-                else:
-                    self.warning.emit(tr("warn.gray_unavailable"))
-                mode = "warm_dim"
-        ambient, top_bar, countdown, breathing = hud_layers(mode, cfg)
+        ambient, top_bar, countdown = hud_layers(mode, cfg)
         corner = self._effective_corner()
         bar_edge = "top" if corner.startswith("top") else "bottom"
         log.info(
@@ -461,13 +483,11 @@ class EffectController(QObject):
             cfg.effect_screens, cfg.exclude_from_capture,
         )
         if ambient or top_bar or countdown:
-            self._overlays.show(ambient, top_bar, countdown, breathing)
+            self._overlays.show(ambient, top_bar, countdown)
         # Audio Only without HUD: nothing is drawn
 
     def _stop_visuals(self) -> None:
-        fade = self._config().fade_ms
         self._overlays.hide()
-        self._gray.fade_to(0.0, fade)
 
     def _prepare_sounds(self, cfg: Config) -> None:
         start_pool = self._sound_pool(cfg, "start")

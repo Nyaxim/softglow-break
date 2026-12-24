@@ -16,27 +16,30 @@ from .keys import normalize_hotkey
 
 log = logging.getLogger(__name__)
 
-CONFIG_VERSION = 26
+CONFIG_VERSION = 1
 
-VISUAL_MODES = ("top_bar", "edge_glow", "warm_dim", "grayscale", "audio_only")
+VISUAL_MODES = ("edge_glow", "warm_dim", "audio_only")
 ROTATION_PERIODS = ("break", "session", "day", "week")
-GRAYSCALE_MODES = ("pulse", "full")
 BUILTIN_SOUND_IDS = ("chime", "soft_bell", "marimba", "kalimba", "glass")
 SOUND_IDS = BUILTIN_SOUND_IDS + ("custom",)
 HUD_CORNERS = ("bottom_right", "bottom_left", "top_right", "top_left")
 # How the ambient effect is shown during a break.
 AMBIENT_STYLES = ("steady", "blink_stay", "once")
-# All Edge Glow styles.
-EDGE_STYLES = (
-    "steady", "blink_stay", "once",
-    "perimeter", "runner", "wave", "pendulum",
-    "corners", "aurora", "heartbeat", "warmup",
-    "speed_lines", "sparkles", "spinner",
+# All Edge Glow styles, grouped by character. The group order is the order shown
+# in Settings; every ticked style still has the same chance in the flat pool.
+EDGE_STYLE_GROUPS = (
+    ("calm", ("steady", "blink_stay", "once", "vignette")),
+    ("timer", ("perimeter", "warmup", "hourglass", "sunset")),
+    ("motion", ("runner", "wave", "pendulum", "corners", "spinner", "eye_path")),
+    ("rhythm", ("heartbeat", "breathing")),
+    ("atmosphere", ("aurora", "sparkles", "speed_lines", "ripple")),
+    ("art", ("frost", "roots")),
 )
+EDGE_STYLES = tuple(s for _group, styles in EDGE_STYLE_GROUPS for s in styles)
 ROTATE_EDGE_STYLES = EDGE_STYLES
-# Rotation pools: top_bar is intentionally excluded because the progress bar is a
-# separate always-available feature controlled independently.
-ROTATE_DEFAULT_MODES = ("edge_glow", "warm_dim", "grayscale")
+# Break effect modes that can be part of the rotation pool. The progress bar is a
+# separate always-available HUD layer, not a mode.
+ROTATE_DEFAULT_MODES = ("edge_glow", "warm_dim")
 ROTATE_DEFAULT_COLORS = (
     "#2EC4B6",  # teal
     "#4C9AFF",  # blue
@@ -125,8 +128,8 @@ class Config:
     fade_ms: int = 1200
     # steady     = whole break, no attention cue
     # blink_stay = N slow blinks to catch the eye, then stays lit until the break ends
-    # blink      = N slow blinks, then disappears (only the top bar + countdown remain)
     # once       = shown for a few seconds, then disappears
+    # (Edge Glow also offers the animated styles listed in EDGE_STYLE_GROUPS.)
     edge_style: str = "blink_stay"
     dim_style: str = "once"           # blinking a full-screen dim is much more intrusive
     blink_count: int = 3
@@ -145,10 +148,6 @@ class Config:
     # Hovering the countdown reveals "End break" / "+N min" buttons. Over fullscreen
     # apps the cursor has to rest on it a little longer (no accidental clicks in games).
     countdown_clickable: bool = True
-
-    # Grayscale (Magnification API)
-    grayscale_mode: str = "pulse"
-    grayscale_pulse_seconds: float = 5.0
 
     # Unified selection pools (1 checked = always that item, 2+ checked = alternate each break)
     rotate_effects_pool: str = ",".join(ROTATE_DEFAULT_MODES)
@@ -272,8 +271,6 @@ class Config:
             rotation_period=self.rotation_period if self.rotation_period in ROTATION_PERIODS else d.rotation_period,
             blink_count=int(_clamp(self.blink_count, 2, 5)),
             hud_corner=self.hud_corner if self.hud_corner in HUD_CORNERS else d.hud_corner,
-            grayscale_mode=self.grayscale_mode if self.grayscale_mode in GRAYSCALE_MODES else d.grayscale_mode,
-            grayscale_pulse_seconds=_clamp(self.grayscale_pulse_seconds, 1, 60),
             # "file:<name>" = a bundled WAV; if that file is gone the player falls back.
             sound_id=self.sound_id if _valid_sound(self.sound_id) else d.sound_id,
             sound_end_id=self.sound_end_id if _valid_sound(self.sound_end_id) else d.sound_end_id,
@@ -303,20 +300,17 @@ def _valid_sound(sound_id: str) -> bool:
     return sound_id in SOUND_IDS or sound_id.startswith("file:")
 
 
-def active_modes(cfg: Config, grayscale_available: bool = True) -> list[str]:
+def active_modes(cfg: Config) -> list[str]:
     """Visual modes enabled in the unified effect pool (empty if audio_only)."""
     if cfg.visual_mode == "audio_only":
         return []
     modes = [m for m in parse_csv(cfg.rotate_effects_pool) if m in ROTATE_DEFAULT_MODES]
-    modes = [m for m in modes if m != "grayscale" or grayscale_available]
-    return modes or (["edge_glow"] if cfg.visual_mode == "grayscale" and not grayscale_available else [
-        cfg.visual_mode if cfg.visual_mode in ROTATE_DEFAULT_MODES else "edge_glow"
-    ])
+    return modes or [cfg.visual_mode if cfg.visual_mode in ROTATE_DEFAULT_MODES else "edge_glow"]
 
 
-def active_effect_tokens(cfg: Config, grayscale_available: bool = True) -> list[str]:
-    """Flat equal-weight pool of break effects: 'edge_glow:<style>', 'warm_dim', 'grayscale'."""
-    modes = active_modes(cfg, grayscale_available)
+def active_effect_tokens(cfg: Config) -> list[str]:
+    """Flat equal-weight pool of break effects: 'edge_glow:<style>' and 'warm_dim'."""
+    modes = active_modes(cfg)
     if not modes:
         return []
     out: list[str] = []
@@ -328,8 +322,6 @@ def active_effect_tokens(cfg: Config, grayscale_available: bool = True) -> list[
         out.extend(f"edge_glow:{s}" for s in styles)
     if "warm_dim" in modes:
         out.append("warm_dim")
-    if "grayscale" in modes:
-        out.append("grayscale")
     return out
 
 
@@ -347,20 +339,20 @@ def active_hotkeys(cfg: Config) -> dict[str, str]:
     return out
 
 
-def hud_layers(mode: str, cfg: Config) -> tuple[Optional[str], bool, bool, bool]:
+def hud_layers(mode: str, cfg: Config) -> tuple[Optional[str], bool, bool]:
     """Which on-screen layers a break shows for a visual mode.
 
-    Returns (ambient, top_bar, countdown, bar_breathes).
-      * ambient   — "edge_glow" / "warm_dim" or None (Grayscale uses the Magnification API instead)
-      * top_bar   — the time-remaining bar. Always on in Top Bar mode (it IS the effect).
+    Returns (ambient, top_bar, countdown).
+      * ambient   — "edge_glow" / "warm_dim" or None
+      * top_bar   — the time-remaining bar (an independent HUD layer for every mode)
       * countdown — small number + skip hotkey in a corner
       * Audio Only draws nothing unless `hud_in_audio_only` is set, so games are unaffected.
     """
     hud_ok = mode != "audio_only" or cfg.hud_in_audio_only
     ambient = mode if mode in ("edge_glow", "warm_dim") else None
-    bar = mode == "top_bar" or (cfg.show_top_bar and hud_ok)
+    bar = cfg.show_top_bar and hud_ok
     counter = cfg.show_countdown and hud_ok
-    return ambient, bar, counter, mode == "top_bar"
+    return ambient, bar, counter
 
 
 def _minutes(hhmm: str) -> int:
@@ -412,151 +404,30 @@ def _coerce(value: Any, target: type) -> Any:
 
 
 def _migrate(raw: dict) -> None:
-    """Upgrade older config dicts in place. Only values that were still at the
-    old defaults are changed — deliberate user choices are kept."""
+    """Upgrade older config dicts in place, one `if version < N:` step per format
+    change. Only values that were still at the old defaults should be changed —
+    deliberate user choices are kept.
+
+    0.9.x is the first public release, so the current format is version 1 and there
+    are no steps yet. Unknown keys are ignored and invalid values are fixed by
+    Config.validated(), so a plain field addition/removal needs no step.
+    """
     version = raw.get("config_version", 1)
-    if version < 2:
-        if raw.get("work_minutes") in (25, 25.0):
-            raw["work_minutes"] = 60.0
-        if str(raw.get("hotkey_skip", "")).replace(" ", "").lower() == "ctrl+alt+s":
-            raw["hotkey_skip"] = "Ctrl+Q"
-    if version < 5 and raw.get("edge_style") == "blink":
-        # v1.3 default; the intended scenario is "blink, then stay lit".
-        raw["edge_style"] = "blink_stay"
-    if version < 6:
-        # New defaults (only replaced if the user never changed the old ones).
-        if raw.get("work_minutes") in (60, 60.0):
-            raw["work_minutes"] = 50.0
-        if raw.get("idle_reset_minutes") in (5, 5.0):
-            raw["idle_reset_minutes"] = 10.0
-    if version < 7:
-        # Hotkeys became optional; only skip is on by default. Pause / postpone stay
-        # on only if the user had changed their combination (a deliberate choice).
-        raw.setdefault("hotkey_skip_enabled", True)
-        pause = str(raw.get("hotkey_pause", "Ctrl+Alt+P")).replace(" ", "").lower()
-        later = str(raw.get("hotkey_postpone", "Ctrl+Alt+L")).replace(" ", "").lower()
-        raw.setdefault("hotkey_pause_enabled", pause != "ctrl+alt+p")
-        raw.setdefault("hotkey_postpone_enabled", later != "ctrl+alt+l")
-    if version < 9 and raw.get("warning_depth") in (5, 5.0):
-        raw["warning_depth"] = 10        # new default (only if never changed)
-    if version < 11:
-        # Start and end sounds became separate: the end keeps what was used for both.
-        raw.setdefault("sound_end_id", raw.get("sound_id", "chime"))
-        raw.setdefault("custom_sound_end_path", raw.get("custom_sound_path", ""))
-        # The 100–200% boost was removed; 100% is now already the loudest clean level.
-        try:
-            if float(raw.get("sound_volume", 0)) > 100:
-                raw["sound_volume"] = 100
-        except (TypeError, ValueError):
-            pass
-    if version < 12:
-        # Ctrl+Q collided with common game controls: move an unchanged default.
-        if str(raw.get("hotkey_skip", "Ctrl+Q")).replace(" ", "").lower() == "ctrl+q":
-            raw["hotkey_skip"] = "Ctrl+Shift+Q"
-    if version < 13:
-        raw.pop("bar_position", None)    # the bar now always sits on the very bottom edge
-    if version < 14:
-        # "Postpone a due break until the call ends" was removed (calls only keep the
-        # timer counting now).
-        raw.pop("call_defers_break", None)
-        raw.pop("call_max_defer_minutes", None)
-    if version < 15:
-        # New defaults: 2-minute break once an hour (only replace unchanged old defaults).
-        if raw.get("work_minutes") in (50, 50.0):
-            raw["work_minutes"] = 60.0
-        if raw.get("break_minutes") in (5, 5.0):
-            raw["break_minutes"] = 2.0
-    if version < 16:
-        # top_bar was removed from the rotation pool (progress bar is a separate feature).
-        if isinstance(raw.get("rotate_effects_pool"), str):
-            raw["rotate_effects_pool"] = join_csv(
-                [m for m in parse_csv(raw["rotate_effects_pool"]) if m in ROTATE_DEFAULT_MODES]
-            )
-    if version < 17:
-        # Remove "blink" from rotation pool and default sound rotation to built-ins only.
-        raw.setdefault("rotation_enabled", True)
-        if isinstance(raw.get("rotate_edge_styles_pool"), str):
-            raw["rotate_edge_styles_pool"] = join_csv(
-                [s for s in parse_csv(raw["rotate_edge_styles_pool"]) if s in ROTATE_EDGE_STYLES]
-            )
-        if not raw.get("rotate_sounds_pool"):
-            raw["rotate_sounds_pool"] = ",".join(BUILTIN_SOUND_IDS)
-    if version < 18:
-        # Option C unified model: 1 ticked = fixed, 2+ ticked = alternate.
-        # Translate old master/per-section toggles cleanly into single-item pools.
-        rot_master = bool(raw.pop("rotation_enabled", True))
-        rot_eff = bool(raw.pop("rotate_effects", True))
-        rot_col = bool(raw.pop("rotate_colors", True))
-        rot_snd = bool(raw.pop("rotate_sounds", True))
-        rand_corner = bool(raw.pop("random_hud_corner", True))
-        if not (rot_master and rot_eff):
-            vm = str(raw.get("visual_mode", "edge_glow"))
-            if vm in ROTATE_DEFAULT_MODES:
-                raw["rotate_effects_pool"] = vm
-            raw["rotate_edge_styles_pool"] = str(raw.get("edge_style", "blink_stay"))
-        if not (rot_master and rot_col):
-            raw["rotate_colors_pool"] = str(raw.get("overlay_color", "#2EC4B6"))
-        if not (rot_master and rot_snd):
-            sid = str(raw.get("sound_id", "chime"))
-            raw["rotate_sounds_pool"] = sid
-        if not (rot_master and rand_corner):
-            raw["hud_corners_pool"] = str(raw.get("hud_corner", "bottom_right"))
-        else:
-            raw.setdefault("hud_corners_pool", ",".join(HUD_CORNERS))
-    if version < 19:
-        # Restored separate start/end sound pools.
-        if "rotate_sounds_end_pool" not in raw:
-            raw["rotate_sounds_end_pool"] = raw.get("rotate_sounds_pool", ",".join(BUILTIN_SOUND_IDS))
-    if version < 21:
-        # Existing configs already belong to configured installs; skip onboarding.
-        raw.setdefault("first_run_done", True)
-    if version < 22:
-        # Append new soft anime-inspired edge styles only if the user still had the
-        # full previous default rotation pool (preserve custom subsets untouched).
-        if isinstance(raw.get("rotate_edge_styles_pool"), str):
-            cur = parse_csv(raw["rotate_edge_styles_pool"])
-            old_default = {s for s in ROTATE_EDGE_STYLES if s not in ("speed_lines", "sparkles")}
-            if set(cur) >= old_default:
-                for extra in ("speed_lines", "sparkles"):
-                    if extra not in cur:
-                        cur.append(extra)
-                raw["rotate_edge_styles_pool"] = join_csv(cur)
-    if version < 24:
-        # Unify unchanged default hotkeys under the Ctrl+Shift+ family.
-        for key, old_def, new_def in (
-            ("hotkey_break_now", "ctrl+alt+b", "Ctrl+Shift+S"),
-            ("hotkey_postpone", "ctrl+alt+l", "Ctrl+Shift+L"),
-            ("hotkey_pause", "ctrl+alt+p", "Ctrl+Shift+P"),
-        ):
-            val = str(raw.get(key, "")).replace(" ", "").lower()
-            if val == old_def:
-                raw[key] = new_def
-    if version < 26:
-        # Removed "blink" (blink & hide) and replaced it with "spinner" (elastic loader arcs).
-        if raw.get("edge_style") == "blink":
-            raw["edge_style"] = "blink_stay"
-        if raw.get("dim_style") == "blink":
-            raw["dim_style"] = "once"
-        if isinstance(raw.get("rotate_edge_styles_pool"), str):
-            cur = [s for s in parse_csv(raw["rotate_edge_styles_pool"]) if s in EDGE_STYLES]
-            old_default = {s for s in EDGE_STYLES if s != "spinner"}
-            if set(cur) >= old_default and "spinner" not in cur:
-                cur.append("spinner")
-            raw["rotate_edge_styles_pool"] = join_csv(cur)
+    if not isinstance(version, int):
+        version = 1
+    # Future steps go here, e.g.:
+    # if version < 2:
+    #     ...
     if version < CONFIG_VERSION:
         log.info("Config migrated v%s → v%s", version, CONFIG_VERSION)
 
 
 class ConfigStore:
-    def __init__(self, path: Path, legacy_path: Optional[Path] = None) -> None:
+    def __init__(self, path: Path) -> None:
         self.path = path
-        self.legacy_path = legacy_path
 
     def load(self) -> Config:
         source = self.path
-        if not self.path.exists() and self.legacy_path and self.legacy_path.exists():
-            source = self.legacy_path
-            log.info("Migrating config from %s", self.legacy_path)
         try:
             raw = json.loads(source.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
@@ -567,11 +438,10 @@ class ConfigStore:
             return cfg
         except (OSError, ValueError) as exc:
             log.warning("config.json unreadable (%s); using defaults", exc)
-            if source == self.path:
-                try:
-                    self.path.replace(self.path.with_suffix(".json.bad"))
-                except OSError:
-                    pass
+            try:
+                self.path.replace(self.path.with_suffix(".json.bad"))
+            except OSError:
+                pass
             return Config().validated()
 
         _migrate(raw)

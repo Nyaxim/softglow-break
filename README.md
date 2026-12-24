@@ -4,8 +4,8 @@ A quiet, non-intrusive break reminder for Windows that stays out of your way —
 and stays varied so you don't learn to tune it out.
 
 Instead of popping up windows or stealing focus, Softglow Break uses **passive
-visual cues** (soft animated edge glow, warm screen tint, grayscale pulse, thin
-progress bar, compact countdown) plus optional start/end chimes. Overlays are
+visual cues** (soft animated edge glow, warm screen tint, thin progress bar,
+compact countdown) plus optional start/end chimes. Overlays are
 click-through, never steal focus, and stay hidden from screen sharing and
 recordings by default.
 
@@ -14,15 +14,17 @@ Interface languages: **English** and **Ukrainian**.
 ## Features
 
 - **Equal-chance rotation (zero hidden overrides).** Every ticked Edge Glow
-  animation, Warm Dim, and Grayscale share equal probability in one flat pool.
+  animation and Warm Dim share equal probability in one flat pool.
   The same rule applies to colors, HUD corners, and start/end sounds: tick **1**
   to fix it, or **2+** to alternate every **break**, **session**, **day**, or
   **week** without back-to-back repeats.
-- **Break effects:** 14 seamless **Edge Glow** animations (steady, blink & stay,
-  pulse once, perimeter timer, runner beam, wave, pendulum, corner brackets,
-  aurora, heartbeat, warmup, speed lines, sparkles, elastic loading spinner),
-  **Warm Dim** (full-screen overlay), **Grayscale** (Windows system filter), or
-  **Audio Only**.
+- **Break effects:** 22 seamless **Edge Glow** animations in one grouped list —
+  calm (steady, blink & stay, once, soft vignette), break timers (perimeter,
+  warm-up, hourglass, sunset), movement along the edges (runner beam, wave,
+  pendulum, corner brackets, loading spinner, eye-exercise light), rhythm
+  (heartbeat, 4-4-4-4 breathing), atmosphere (aurora, sparkles, speed lines,
+  ripples from the countdown corner) and artistic (frost, roots) — plus
+  **Warm Dim** (full-screen overlay) or **Audio Only**.
 - **Smart activity tracking:** counts real screen time from mouse, keyboard,
   and Xbox (XInput) controllers. Fullscreen video and calls keep the timer
   counting; leaving the PC (10 min default) resets it.
@@ -65,18 +67,10 @@ Requires **Windows 10 (2004+) / Windows 11, 64-bit**.
 - To capture overlays in screenshots or recordings, temporarily disable
   *Settings → General → Hide overlays from screen sharing and recording*.
 
-## If the screen stays black and white
-
-1. Right-click the tray icon → **Restore screen colors**.
-2. If that fails, run `SoftglowBreak.exe --reset-colors` from
-   `%LOCALAPPDATA%\Programs\Softglow Break`.
-3. Check logs in `%LOCALAPPDATA%\SoftglowBreak\softglowbreak.log` (`Grayscale:`).
-
 ## Good to know
 
 - **Exclusive fullscreen** games bypass the Windows compositor, so overlays aren't
   visible there (use borderless / windowed fullscreen).
-- **Grayscale** changes the whole screen and may still appear in screen captures.
 - **Anti-cheat:** capture-exclusion (`WDA_EXCLUDEFROMCAPTURE`) is on by default;
   turn it off in *Settings → General* if a strict anti-cheat dislikes it.
 - Some games block global hotkeys while focused; use the hover buttons on the

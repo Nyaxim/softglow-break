@@ -55,14 +55,12 @@ class FirstRunDialog(QDialog):
     def __init__(
         self,
         config: Config,
-        grayscale_available: bool,
         autostart_enabled: bool = True,
         preview_effect: Optional[Callable[[str, Optional[str], Optional[str]], None]] = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._base = config
-        self._gray_ok = grayscale_available
         self._preview_effect = preview_effect
         self._open_more = False
         self._updating_lang = False
@@ -214,8 +212,6 @@ class FirstRunDialog(QDialog):
         if config.visual_mode == "audio_only":
             return "audio_only"
         pool = [m for m in parse_csv(config.rotate_effects_pool) if m in ROTATE_DEFAULT_MODES]
-        if not self._gray_ok:
-            pool = [m for m in pool if m != "grayscale"]
         if len(pool) >= 2:
             return _ROTATE_OPTION
         if len(pool) == 1:
@@ -228,8 +224,6 @@ class FirstRunDialog(QDialog):
         self._effect.addItem(tr("first_run.effect_rotate"), _ROTATE_OPTION)
         self._effect.addItem(tr("mode.edge_glow"), "edge_glow")
         self._effect.addItem(tr("mode.warm_dim"), "warm_dim")
-        if self._gray_ok:
-            self._effect.addItem(tr("mode.grayscale"), "grayscale")
         self._effect.addItem(tr("mode.audio_only"), "audio_only")
         idx = self._effect.findData(selected)
         self._effect.setCurrentIndex(max(0, idx))
@@ -339,7 +333,7 @@ class FirstRunDialog(QDialog):
 
     def result_config(self) -> Config:
         choice = self._effect.currentData()
-        default_pool = [m for m in ROTATE_DEFAULT_MODES if self._gray_ok or m != "grayscale"]
+        default_pool = list(ROTATE_DEFAULT_MODES)
         if choice == _ROTATE_OPTION:
             visual_mode = "edge_glow"
             effects_pool = ",".join(default_pool)

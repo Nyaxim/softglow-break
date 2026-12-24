@@ -22,17 +22,15 @@ from .config import Config, ConfigStore, active_hotkeys
 from .effects import EffectController
 from .hotkeys import HotkeyManager
 from .i18n import tr
-from .magnification import recover_stale_state
 from .overlays import describe_screens
 from .first_run_dialog import FirstRunDialog
-from .paths import ASSETS_DIR, CONFIG_PATH, GRAYSCALE_FLAG, IS_FROZEN, LEGACY_CONFIG_PATH, LOG_PATH, ensure_dirs
+from .paths import ASSETS_DIR, CONFIG_PATH, IS_FROZEN, LOG_PATH, ensure_dirs
 from .settings_dialog import SettingsDialog
 from .shake import ShakeDetector
 from .theme import apply_app_theme
 from .timer_engine import BreakTimer, EngineState
 from .tray import TrayController
 from .updater import CHECK_INTERVAL_S, UpdateChecker, UpdateInfo, launch_installer
-from .watchdog import spawn_watchdog
 
 log = logging.getLogger("app")
 
@@ -50,7 +48,7 @@ class SoftglowBreakApp(QObject):
         super().__init__()
         self._qapp = qapp
         self._qt_translator: Optional[QTranslator] = None
-        self._store = ConfigStore(CONFIG_PATH, LEGACY_CONFIG_PATH)
+        self._store = ConfigStore(CONFIG_PATH)
         self.config: Config = self._store.load()
         self._set_language(self.config.language)
         self._shut_down = False
@@ -69,7 +67,7 @@ class SoftglowBreakApp(QObject):
         self.hotkeys = HotkeyManager(self)
         self.shake = ShakeDetector(self)
         self.updater = UpdateChecker(self)
-        self.tray = TrayController(provider, self.effects.grayscale_available, self)
+        self.tray = TrayController(provider, self)
 
         # Engine → effects / UI
         self.engine.break_started.connect(lambda secs: self.effects.start_break(secs))
@@ -89,7 +87,6 @@ class SoftglowBreakApp(QObject):
         self.tray.pause_requested.connect(self.engine.pause)
         self.tray.resume_requested.connect(self.engine.resume)
         self.tray.test_requested.connect(self._test_break)
-        self.tray.restore_colors_requested.connect(self._restore_colors)
         self.tray.mode_selected.connect(self._set_mode)
         self.tray.sound_toggle_requested.connect(self._toggle_sound)
         self.tray.update_requested.connect(self._install_update)
@@ -128,11 +125,11 @@ class SoftglowBreakApp(QObject):
         log.info(
             "Ready: mode=%s effects=[%s] work=%gm break=%gm idle=%gm warn=%ds micro=%s "
             "call_keep=%s call_mute=%s hud_screen=%s effect_screens=%s exclude=%s "
-            "sound=%s lang=%s gray_ok=%s screens=[%s]",
+            "sound=%s lang=%s screens=[%s]",
             c.visual_mode, c.rotate_effects_pool, c.work_minutes, c.break_minutes, c.idle_reset_minutes,
             c.warning_seconds, c.micro_enabled, c.call_keeps_timer, c.call_mutes_sound,
             c.hud_screen, c.effect_screens, c.exclude_from_capture,
-            c.sound_enabled, c.language, self.effects.grayscale_available, describe_screens(),
+            c.sound_enabled, c.language, describe_screens(),
         )
         QTimer.singleShot(STARTUP_TRIM_MS, self._trim_memory)
         self._update_timer.start()
@@ -208,11 +205,6 @@ class SoftglowBreakApp(QObject):
         if self.engine.state is EngineState.BREAK:
             return
         self.effects.start_break(TEST_BREAK_SECONDS, test=True)
-
-    def _restore_colors(self) -> None:
-        ok = self.effects.restore_colors()
-        self.tray.show_message(tr("app.name"), tr("msg.colors_restored" if ok else "msg.colors_failed"),
-                               warning=not ok)
 
     def _set_mode(self, mode: str) -> None:
         if mode == "audio_only":
@@ -323,15 +315,21 @@ class SoftglowBreakApp(QObject):
         if self._started and active_hotkeys(old) != active_hotkeys(new):
             self._register_hotkeys()
 
+    def _keep_runtime_fields(self, new: Config) -> Config:
+        """Dialogs build their result from the config they were opened with. Fields
+        the app updates in the background while a dialog is open (the time of the
+        last update check) must keep their live value, not the stale snapshot."""
+        return replace(new, last_update_check=self.config.last_update_check)
+
     def _open_first_run(self) -> None:
         if self._first_run is not None or self._shut_down:
             return
         self._first_run_autostart = autostart.is_enabled()
         dlg = FirstRunDialog(
             self.config,
-            self.effects.grayscale_available,
             True,  # autostart switch is active by default on the welcome screen
-            preview_effect=lambda mode, style, color: self.effects.preview_effect(mode, style, color),
+            preview_effect=lambda mode, style, color, cfg=None: self.effects.preview_effect(
+                mode, style, color, cfg=cfg),
         )
         dlg.finished.connect(self._on_first_run_finished)
         self._first_run = dlg
@@ -347,7 +345,7 @@ class SoftglowBreakApp(QObject):
         open_more = False
         try:
             if result == QDialog.DialogCode.Accepted:
-                self._apply_config(dlg.result_config())
+                self._apply_config(self._keep_runtime_fields(dlg.result_config()))
                 wanted = dlg.autostart_requested()
                 if wanted != self._first_run_autostart:
                     try:
@@ -384,12 +382,12 @@ class SoftglowBreakApp(QObject):
         self._settings_autostart = autostart.is_enabled()
         dlg = SettingsDialog(
             self.config,
-            self.effects.grayscale_available,
             self._settings_autostart,
             lambda sid, path, vol, kind: self.effects.preview_sound(kind, sid, path, vol),
             self._on_hotkey_recording,
-            preview_effect=lambda mode, style, color: self.effects.preview_effect(mode, style, color),
-            preview_warning=lambda: self.effects.preview_warning(),
+            preview_effect=lambda mode, style, color, cfg=None: self.effects.preview_effect(
+                mode, style, color, cfg=cfg),
+            preview_warning=lambda cfg=None: self.effects.preview_warning(cfg=cfg),
             on_check_updates=self._check_updates_manual,
             on_install_update=self._install_update,
             available_update_version=(self.updater.latest.version if self.updater.latest else None),
@@ -410,7 +408,7 @@ class SoftglowBreakApp(QObject):
             if dlg.factory_reset_requested():
                 factory_reset = True
             elif result == QDialog.DialogCode.Accepted:
-                self._apply_config(dlg.result_config())
+                self._apply_config(self._keep_runtime_fields(dlg.result_config()))
                 wanted = dlg.autostart_requested()
                 if wanted != self._settings_autostart:
                     try:
@@ -529,10 +527,6 @@ def run_app() -> int:
     if not QSystemTrayIcon.isSystemTrayAvailable():
         QMessageBox.critical(None, tr("app.name"), tr("app.no_tray"))
         return 1
-
-    # Undo a grayscale screen left behind by a previous hard crash.
-    recover_stale_state(GRAYSCALE_FLAG)
-    watchdog_proc = spawn_watchdog(GRAYSCALE_FLAG)  # noqa: F841 (kept alive by OS)
 
     controller: Optional[SoftglowBreakApp] = None
 

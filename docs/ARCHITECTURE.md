@@ -7,25 +7,27 @@ commands, see [README.md](../README.md).
 
 `main.py` enforces a strict startup order:
 
-1. **Qt-free helper modes** (`--watchdog`, `--reset-colors`) execute before Qt is
-   imported or any mutex is acquired.
+1. **Retired helper switches** from 0.9.0 (`--watchdog`, `--reset-colors`) exit
+   immediately, so an older installer or uninstaller that still calls them never
+   starts a second copy of the app.
 2. **Per-Monitor DPI Awareness v2** is enabled before `QApplication` exists.
 3. **`app.controller.run_app()`** initializes logging, acquires the single-instance
-   mutex, applies the dark Fusion theme, recovers from any stale grayscale state,
-   spawns the watchdog process, and starts `SoftglowBreakApp`.
+   mutex, applies the dark Fusion theme and starts `SoftglowBreakApp`.
 
-Because of step 1, `app/__init__.py`, `config.py`, `keys.py`, `i18n.py`,
-`magnification.py`, `paths.py`, `cli.py`, `watchdog.py`, and `win32.py` must stay
-free of Qt imports.
+`app/__init__.py`, `config.py`, `keys.py`, `i18n.py`, `paths.py` and `win32.py`
+must stay free of Qt imports.
 
-### Grayscale crash safety
+Every visual is drawn by the app's own click-through overlay windows; nothing
+changes system-wide display settings, so there is no state to restore after a
+crash. (The Grayscale mode, which used the Windows Magnification API together with
+a crash-recovery watchdog, was removed in 0.9.1.)
 
-- Before applying a non-identity matrix via `MagSetFullscreenColorEffect`, a flag
-  file is written to `%LOCALAPPDATA%\SoftglowBreak\grayscale_active.flag`.
-- On shutdown or normal exit, identity is re-applied several times asynchronously
-  before calling `MagUninitialize()`, and the flag is removed only after success.
-- A separate `--watchdog` process monitors the main PID and resets screen colors if
-  the app terminates unexpectedly while the flag exists.
+### Config format
+
+`config.json` carries `config_version` (currently 1, the format of the first public
+release). `app.config._migrate()` is the place for future `if version < N:` steps;
+plain field additions/removals need no step because unknown keys are ignored and
+`Config.validated()` repairs invalid values.
 
 ## Module map
 
@@ -36,9 +38,8 @@ free of Qt imports.
 | `app/controller.py` | `SoftglowBreakApp` coordinator, lifecycle, logging, mutex, signal handling |
 | `app/timer_engine.py` | Work / break state machine, skip, postpone, pause, since-break tracking |
 | `app/activity.py` | Input polling (mouse, keyboard, XInput), call detection (Core Audio + `CapabilityAccessManager`), fullscreen video detection |
-| `app/overlays.py` | Click-through layered overlays: 4-strip edge glow animations, warm dim, progress bar, hover-expandable countdown, warning brackets, postpone toast |
+| `app/overlays.py` | Click-through layered overlays: 4-strip edge glow animations (incl. frost/roots growth), warm dim, progress bar, hover-expandable countdown, warning brackets, postpone toast |
 | `app/glow.py` | Dithered gradient strip renderer and cache (prevents color banding) |
-| `app/grayscale.py`, `app/magnification.py` | Windows Magnification API wrapper and fade/pulse/recovery controller |
 | `app/effects.py` | Connects breaks, warnings, rotation pools, visuals, and sounds |
 | `app/audio.py` | Synthesized chimes and normalized WAV playback via Windows `PlaySound` |
 | `app/shake.py` | Hook-free, mixed-DPI-safe mouse-shake gesture detector |
@@ -49,23 +50,35 @@ free of Qt imports.
 | `app/updater.py` | Daily GitHub Releases checker, HTTPS/SHA-256 verification, silent installer launch |
 | `app/hotkeys.py`, `app/keys.py` | Layout-independent global hotkeys |
 | `app/i18n.py` | English and Ukrainian translations |
-| `app/autostart.py`, `app/watchdog.py`, `app/cli.py`, `app/win32.py`, `app/paths.py` | Windows integration, paths (`APP_DIR`, `ASSETS_DIR`, `CONFIG_DIR`, `DATA_DIR`) |
+| `app/autostart.py`, `app/win32.py`, `app/paths.py` | Windows integration, paths (`APP_DIR`, `ASSETS_DIR`, `CONFIG_DIR`, `DATA_DIR`) |
 | `tools/make_icon.py` | Generates multi-size `assets/app.ico` and `assets/logo.png` |
 | `tools/version_info.py` | Writes `assets/version_info.txt` from `app/__init__.py` |
 | `tools/slim_dist.py` | Removes unused Qt DLLs/plugins/translations from `dist/SoftglowBreak/` |
 | `build.bat`, `installer.iss` | Isolated `.venv-build` build pipeline, PyInstaller bundling, Inno Setup 6 script |
 
-## Rotation model
+## Effects & rotation model
+
+Edge Glow styles are listed in `app.config.EDGE_STYLE_GROUPS` (calm, break timers,
+movement along the edges, rhythm, atmosphere, artistic). The groups only order the
+Settings list; Warm Dim is shown there as one more item ("Full screen").
 
 Break effects use a single flat equal-weight pool built by
 `app.config.active_effect_tokens()`:
 
 - If `edge_glow` is enabled, each ticked Edge Glow style becomes its own token
   (`edge_glow:<style>`).
-- If `warm_dim` or `grayscale` is enabled, each adds one token (`warm_dim`,
-  `grayscale`).
-- `EffectController` picks from this flat list using the configured cadence
-  (`break`, `session`, `day`, or `week`), avoiding back-to-back repeats.
+- If `warm_dim` is enabled, it adds one token (`warm_dim`).
+- `EffectController` picks from this flat list using the configured cadence:
+  `break` and `session` avoid repeating the previous pick; `day` and `week` use a
+  deterministic shuffled cycle per period number (`_pick_seeded`), so every item is
+  used once per cycle and two consecutive days/weeks never get the same item.
+
+All edge animations are computed in full-monitor coordinates, so the four strip
+windows match at the corners. Frost and roots are generated once per break
+(`art_segments`) and drawn incrementally into a cached image per strip.
+
+Settings previews (▶) pass the dialog's unsaved values as a draft config; the
+overlays read it only while the preview is on screen.
 
 ## Packaging, sounds & releases
 

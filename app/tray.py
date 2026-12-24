@@ -145,7 +145,7 @@ class TrayFlyout(QWidget):
     settings_clicked = pyqtSignal()
     quit_clicked = pyqtSignal()
 
-    def __init__(self, grayscale_available: bool) -> None:
+    def __init__(self) -> None:
         # Qt.Popup: closes on any outside click. Focus here is fine — the user
         # explicitly clicked the tray icon (overlays are the no-focus part).
         super().__init__(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
@@ -264,7 +264,6 @@ class TrayFlyout(QWidget):
         for m in (*ROTATE_DEFAULT_MODES, "audio_only"):
             act = mode_menu.addAction(mode_label(m))
             act.setCheckable(True)
-            act.setEnabled(m != "grayscale" or grayscale_available)
             act.triggered.connect(lambda _=False, mode=m: self._on_mode_picked(mode))
             self._mode_group.addAction(act)
             self._mode_actions[m] = act
@@ -434,18 +433,15 @@ class TrayController(QObject):
     pause_requested = pyqtSignal(object)  # seconds or None
     resume_requested = pyqtSignal()
     test_requested = pyqtSignal()
-    restore_colors_requested = pyqtSignal()
     mode_selected = pyqtSignal(str)
     sound_toggle_requested = pyqtSignal()
     update_requested = pyqtSignal()
     settings_requested = pyqtSignal()
     quit_requested = pyqtSignal()
 
-    def __init__(self, config_provider: Callable[[], Config], grayscale_available: bool,
-                 parent: QObject | None = None) -> None:
+    def __init__(self, config_provider: Callable[[], Config], parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._config = config_provider
-        self._grayscale_available = grayscale_available
         self._tray = QSystemTrayIcon(self)
         self._tray.setIcon(render_tray_icon(EngineState.WORKING, 0.0))
         self._tray.setToolTip(tr("app.name"))
@@ -468,7 +464,7 @@ class TrayController(QObject):
         self._flyout.set_update(self._update_version, self._update_pct)
 
     def _build_flyout(self) -> None:
-        fly = TrayFlyout(self._grayscale_available)
+        fly = TrayFlyout()
         fly.break_now_clicked.connect(self._emit_and_hide(fly, self.break_now_requested))
         fly.skip_clicked.connect(self.skip_requested)
         fly.postpone_clicked.connect(self._emit_and_hide(fly, self.postpone_requested))
@@ -509,15 +505,12 @@ class TrayController(QObject):
         for m in (*ROTATE_DEFAULT_MODES, "audio_only"):
             act = mode_menu.addAction(mode_label(m))
             act.setCheckable(True)
-            act.setEnabled(m != "grayscale" or self._grayscale_available)
             act.triggered.connect(lambda _=False, mode=m: self.mode_selected.emit(mode))
             self._mode_group.addAction(act)
             self._mode_actions[m] = act
         self._test_action = menu.addAction(tr("menu.test"))
         self._test_action.setToolTip(tr("menu.test_tip"))
         self._test_action.triggered.connect(self.test_requested)
-        # Always available: the escape hatch if the screen ever stays gray.
-        menu.addAction(tr("menu.restore_colors")).triggered.connect(self.restore_colors_requested)
 
         menu.addSeparator()
         menu.addAction(tr("menu.settings")).triggered.connect(self.settings_requested)
@@ -564,7 +557,7 @@ class TrayController(QObject):
 
     def set_mode(self, mode: str) -> None:
         cfg = self._config()
-        tokens = active_effect_tokens(cfg, self._grayscale_available)
+        tokens = active_effect_tokens(cfg)
         count = 0 if mode == "audio_only" else len(tokens)
         self._flyout.set_mode(mode, count)
         if count >= 2:
