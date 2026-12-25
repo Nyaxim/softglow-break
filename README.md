@@ -19,6 +19,9 @@ recordings by default.
 
 ---
 
+https://github.com/user-attachments/assets/ca326e26-5c7e-47e9-a005-2954a40e886c
+
+
 ## ✨ Why Softglow Break?
 
 - **Zero interruptions.** No modal popups, no stolen focus, click-through
