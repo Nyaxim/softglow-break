@@ -38,7 +38,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QWidget
 
 from . import win32
-from .config import Config, base_color, base_corner
+from .config import Config, base_color, base_corner, effect_option
 from .i18n import format_elapsed_short, tr
 from .glow import GlowCache, gradient_stops, render_strip
 from .icons import draw_skip
@@ -104,16 +104,16 @@ def _with_alpha(color: QColor, alpha: float) -> QColor:
 ANIM, HOLD, DONE = "anim", "hold", "done"
 # Continuous Edge Glow animation styles (animated inside AmbientWindow._paint_edge_glow).
 CONTINUOUS_EDGE_STYLES = (
-    "perimeter", "runner", "wave", "pendulum",
-    "corners", "aurora", "heartbeat", "warmup",
-    "speed_lines", "sparkles", "spinner",
-    "hourglass", "sunset", "eye_path", "breathing", "ripple",
-    "frost", "fire", "roots",
+    "perimeter", "enso", "runner", "twins", "wave", "pendulum",
+    "corners", "aurora", "prism", "heartbeat", "warmup",
+    "speed_lines", "sparkles", "fireflies", "lanterns", "spinner",
+    "hourglass", "sunset", "candle", "eye_path", "breathing", "tide", "ripple",
+    "frost", "fire", "roots", "mist",
 )
 # Styles that shape the glow with a global alpha mask (see _build_spatial_mask).
 MASK_EDGE_STYLES = (
-    "perimeter", "runner", "wave", "pendulum", "corners", "spinner",
-    "hourglass", "sunset", "eye_path", "ripple",
+    "perimeter", "enso", "runner", "twins", "wave", "pendulum", "corners", "spinner",
+    "hourglass", "sunset", "eye_path", "tide", "ripple",
 )
 VIGNETTE_COLOR = "#000000"
 BREATH_PHASE_S = 4.0           # box breathing: inhale, hold, exhale, hold — 4 s each
@@ -326,7 +326,7 @@ def _grow_frame_root(out: list, tips: list, rng: random.Random, edge: str, lengt
     wave = depth * rng.uniform(2.2, 4.2)
     wave2 = wave * rng.uniform(0.33, 0.5)
     ph, ph2 = rng.uniform(0.0, 2.0 * math.pi), rng.uniform(0.0, 2.0 * math.pi)
-    width = (rng.uniform(7.0, 10.0) if rng.random() < 0.4 else rng.uniform(3.5, 6.0)) * scale
+    width = (rng.uniform(9.0, 12.5) if rng.random() < 0.4 else rng.uniform(5.0, 8.0)) * scale
 
     def inward_at(a: float) -> float:
         v = centre + amp * math.sin(2.0 * math.pi * a / wave + ph) + 0.35 * amp * math.sin(2.0 * math.pi * a / wave2 + ph2)
@@ -341,20 +341,21 @@ def _grow_frame_root(out: list, tips: list, rng: random.Random, edge: str, lengt
             # Thick along the middle of the edge, thinner where it runs past the corners.
             w = max(0.8, width * (0.45 + 0.55 * math.sin(math.pi * k) ** 0.6))
             out.append((t0 + i * step, prev[0], prev[1], x, y, w))
-            # Short twigs towards the centre (and the odd one towards the edge).
-            if 0.06 < k < 0.94 and rng.random() < 0.02:
+            # Richer organic branching: twigs leave the main root towards centre (and occasionally edge).
+            if 0.05 < k < 0.95 and rng.random() < 0.048:
                 _grow_twig(out, tips, rng, edge, a, inward_at(a), sw, sh, depth, w, t0 + i * step,
-                           towards_centre=rng.random() < 0.8)
+                           towards_centre=rng.random() < 0.82)
         prev = (x, y)
 
 
 def _grow_twig(out: list, tips: list, rng: random.Random, edge: str, a: float, n0: float,
-               sw: float, sh: float, depth: float, width: float, t0: float, *, towards_centre: bool) -> None:
+               sw: float, sh: float, depth: float, width: float, t0: float, *,
+               towards_centre: bool, branch_level: int = 0) -> None:
     """A short, slightly bent branch leaving a frame root; its end can blossom."""
     sign = 1.0 if towards_centre else -1.0
-    length = depth * rng.uniform(0.15, 0.38) * (1.0 if towards_centre else 0.4)
-    slant = rng.uniform(-0.9, 0.9)               # lean along the edge
-    bend = rng.uniform(-0.04, 0.04)
+    length = depth * rng.uniform(0.18, 0.44) * (1.0 if towards_centre else 0.45) * (0.62 if branch_level else 1.0)
+    slant = rng.uniform(-0.95, 0.95)               # lean along the edge
+    bend = rng.uniform(-0.045, 0.045)
     steps = max(3, int(length / max(2.5, depth / 30.0)))
     seg = length / steps
     along, inward = a, n0
@@ -365,10 +366,14 @@ def _grow_twig(out: list, tips: list, rng: random.Random, edge: str, a: float, n
         along += math.sin(ang) * seg
         inward = max(0.0, min(depth * 0.95, inward + sign * math.cos(ang) * seg))
         x, y = _frame_xy(edge, along, inward, sw, sh)
-        w = max(0.6, width * 0.45 * (1.0 - i / steps))
+        w = max(0.6, width * (0.48 if branch_level == 0 else 0.36) * (1.0 - i / steps))
         out.append((t0 + i * seg, px, py, x, y, w))
+        # Occasional delicate sub-branch for a fuller organic root silhouette.
+        if branch_level == 0 and towards_centre and i == steps // 2 and rng.random() < 0.45:
+            _grow_twig(out, tips, rng, edge, along, inward, sw, sh, depth, w * 1.6, t0 + i * seg,
+                       towards_centre=True, branch_level=1)
         px, py = x, y
-    if towards_centre and rng.random() < 0.7:
+    if towards_centre and rng.random() < (0.72 if branch_level == 0 else 0.55):
         tips.append((t0 + length, px, py, rng.uniform(3.2, 5.5), rng.uniform(0.0, 0.35), rng.uniform(0.0, 72.0)))
 
 
@@ -437,8 +442,8 @@ def art_colors(style: str, accent: QColor) -> tuple[QColor, QColor]:
     """(halo, core) colors of a growth style."""
     if style == "frost":
         return _blend_qcolor(accent, QColor("#CFEAFF"), 0.55), _blend_qcolor(accent, QColor("#F4FBFF"), 0.85)
-    # Roots: a dark bark outline and a lighter wood core in the accent color.
-    return _blend_qcolor(accent, QColor("#1A0E05"), 0.62), _blend_qcolor(accent, QColor("#FFF3DC"), 0.15)
+    # Roots: soft warm bark shadow halo and a luminous wood core tinted by accent.
+    return _blend_qcolor(accent, QColor("#241509"), 0.52), _blend_qcolor(accent, QColor("#FFF0D4"), 0.28)
 
 
 # --------------------------------------------------------------------------- #
@@ -466,15 +471,67 @@ FIRE_STOPS = ((0.0, "#FFB84D", 0.62), (0.3, "#FF8A2A", 0.55), (0.65, "#FF5A14", 
 FIRE_CORE_STOPS = ((0.0, "#FFE9B8", 0.45), (0.5, "#FFD27A", 0.30), (1.0, "#FFB347", 0.0))
 
 
+def _make_firefly_specs() -> tuple:
+    rng = random.Random(2026)
+    # (perimeter_u, depth_frac, size_norm, drift_speed, pulse_period, phase, sway_amp)
+    return tuple((
+        rng.random(),
+        rng.uniform(0.18, 0.82),
+        rng.uniform(0.032, 0.062),
+        rng.uniform(-0.012, 0.012),
+        rng.uniform(3.6, 6.8),
+        rng.random(),
+        rng.uniform(0.4, 1.0),
+    ) for _ in range(28))
+
+
+def _make_lantern_specs() -> tuple:
+    rng = random.Random(8842)
+    # (side: 0=left, 1=right, 2=bottom, pos_u, depth_frac, radius_norm, speed, phase, drift_amp)
+    specs = []
+    for i in range(18):
+        side = i % 3
+        specs.append((
+            side,
+            rng.uniform(0.05, 0.95),
+            rng.uniform(0.25, 0.78),
+            rng.uniform(0.16, 0.30),
+            rng.uniform(0.025, 0.055),
+            rng.random(),
+            rng.uniform(4.0, 11.0),
+        ))
+    return tuple(specs)
+
+
+def _make_mist_specs() -> tuple:
+    rng = random.Random(5109)
+    # (side: 0=left, 1=right, depth_frac, len_frac, speed, phase, width_px)
+    return tuple((
+        i % 2,
+        rng.uniform(0.12, 0.86),
+        rng.uniform(0.10, 0.24),
+        rng.uniform(0.06, 0.14),
+        rng.random(),
+        rng.uniform(1.0, 2.2),
+    ) for i in range(34))
+
+
+_FIREFLY_SPECS = _make_firefly_specs()
+_LANTERN_SPECS = _make_lantern_specs()
+_MIST_SPECS = _make_mist_specs()
+
+
 # How much faster time runs during the finale (seconds gained ≈ value × k²):
 # moving effects accelerate in their own direction instead of fighting a new motion.
 FINALE_TIME_WARP = {
-    "runner": 9.0, "spinner": 6.0, "eye_path": 12.0, "wave": 3.0, "ripple": 5.0,
-    "pendulum": 4.0, "corners": 3.0, "aurora": 18.0, "speed_lines": 5.0, "sparkles": 2.0,
+    "runner": 9.0, "spinner": 6.0, "pendulum": 4.0, "corners": 3.0,
+    "aurora": 18.0, "sparkles": 2.0,
 }
 # Extra brightness at the height of each finale.
-FINALE_SWELL = {"steady": 0.7, "once": 0.7, "blink_stay": 0.5, "heartbeat": 0.6, "breathing": 0.4,
-                "warmup": 0.8, "aurora": 0.6, "speed_lines": 0.4, "sparkles": 0.3, "roots": 0.2}
+FINALE_SWELL = {"steady": 0.55, "once": 0.7, "blink_stay": 0.5, "heartbeat": 0.6, "breathing": 0.4,
+                "warmup": 0.8, "aurora": 0.6, "prism": 0.45, "enso": 0.35, "tide": 0.25,
+                "speed_lines": 0.25, "sparkles": 0.3, "fireflies": 0.3, "lanterns": 0.35,
+                "twins": 0.45, "candle": 0.4, "mist": 0.25, "roots": 0.2}
 
 
 def finale_envelope(k: float, start: float = 1.0) -> float:
@@ -706,7 +763,8 @@ class AmbientWindow(_OverlayBase):
         self._art_key: object = None
         self._art_segs: list[tuple] = []
         self._art_births: list[float] = []
-        self._art_img: Optional[QImage] = None
+        self._art_halo_img: Optional[QImage] = None
+        self._art_core_img: Optional[QImage] = None
         self._art_drawn = 0
         # Vignette finale: an accent-colored glow (the vignette glow itself is black).
         self._fx_glow = GlowCache(glow_qimage)
@@ -764,9 +822,12 @@ class AmbientWindow(_OverlayBase):
         accent = m.accent_color()
         prog = m.progress()
         fk = m.finale_k()
+        speed = float(effect_option(cfg, style, "speed", 1.0))
+        direction = str(effect_option(cfg, style, "direction", "cw"))
+        dwell_s = float(effect_option(cfg, "eye_path", "dwell_s", EYE_DWELL_S)) if style == "eye_path" else EYE_DWELL_S
         # Finale: each effect ends in its own way. Moving effects speed up in their
         # own direction (time warp) and merge into a fully lit frame.
-        t_anim = m.t + (FINALE_TIME_WARP.get(style, 0.0) * fk * fk if fk is not None else 0.0)
+        t_anim = m.t * speed + (FINALE_TIME_WARP.get(style, 0.0) * fk * fk if fk is not None else 0.0)
 
         opacity_factor = self._edge_opacity_factor(style, t_anim, prog, fk)
         level = max(0.0, min(1.0, intensity * opacity_factor))
@@ -792,8 +853,8 @@ class AmbientWindow(_OverlayBase):
         img = self._glow.get(key, self._part, self.phys, self.screen_phys, float(strip_t),
                              QColor(glow_color), glow_alpha, None, dpr)
 
-        bg_gain = {"speed_lines": 0.42, "sparkles": 0.56, "frost": 0.30, "roots": 0.28,
-                   "fire": 0.45}.get(style, 1.0)
+        bg_gain = {"speed_lines": 0.42, "sparkles": 0.56, "fireflies": 0.34, "lanterns": 0.36,
+                   "mist": 0.32, "frost": 0.48, "roots": 0.28, "fire": 0.45, "candle": 0.42}.get(style, 1.0)
         p.setOpacity(level * bg_gain)
         p.drawImage(QPointF(0, 0), img)
         if swell > 0.01:
@@ -808,49 +869,261 @@ class AmbientWindow(_OverlayBase):
         # Color-shifting styles recolor the dithered pixels via SourceAtop (zero allocations).
         if style == "aurora":
             self._apply_aurora_tint(p, accent, t_anim, ox, oy, sw, sh)
+        elif style == "prism":
+            self._apply_prism_tint(p, accent, t_anim, ox, oy, sw, sh, fk)
         elif style == "warmup":
             # Finale: the escalation cools back down to the calm start color.
-            self._apply_warmup_tint(p, accent, prog if fk is None else prog * (1.0 - _smoothstep(fk / 0.7)))
+            self._apply_warmup_tint(p, accent, prog if fk is None else prog * (1.0 - _smoothstep(fk / 0.7)), oy, sh)
         elif style == "sunset":
             # Finale: sunrise — the colors run back from dusk to a warm morning.
-            self._apply_sunset_tint(p, accent, prog if fk is None else prog * (1.0 - _smoothstep(fk / 0.6)))
+            self._apply_sunset_tint(p, accent, prog if fk is None else prog * (1.0 - _smoothstep(fk / 0.6)), oy, sh)
 
         # Spatial animation styles multiply alpha via a global screen-space mask so all
         # four edge windows share the exact same continuous field (zero corner seams).
         if style in MASK_EDGE_STYLES:
-            mask = self._build_spatial_mask(style, t_anim, prog, ox, oy, sw, sh, m.corner(), fk)
+            mask = self._build_spatial_mask(style, t_anim, prog, ox, oy, sw, sh, m.corner(), fk,
+                                            direction=direction, dwell_s=dwell_s)
             if mask is not None:
                 p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
                 p.fillRect(self.rect(), mask)
                 p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            if style == "tide" and fk is None:
+                # Subtle soft shoreline crest sheen right along the rising/falling wave.
+                swell = 0.5 + 0.5 * math.sin(2.0 * math.pi * t_anim / 7.5)
+                crest_y = sh * (1.0 - (0.28 + 0.44 * swell))
+                band_h = max(18.0, sh * 0.06)
+                crest = QLinearGradient(0.0, crest_y - band_h - oy, 0.0, crest_y + band_h - oy)
+                sheen_c = _blend_qcolor(QColor(accent), QColor("#FFFFFF"), 0.55)
+                crest.setColorAt(0.0, _with_alpha(sheen_c, 0.0))
+                crest.setColorAt(0.5, _with_alpha(sheen_c, 0.22 * level))
+                crest.setColorAt(1.0, _with_alpha(sheen_c, 0.0))
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+                p.fillRect(self.rect(), QBrush(crest))
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            elif style in ("runner", "twins") and fk is None:
+                # Luminous comet-head glint on the leading edge of each beam.
+                glint_c = _blend_qcolor(QColor(accent), QColor("#FFFFFF"), 0.72)
+                tl_d = self._tl_angle_deg(sw, sh)
+                if style == "runner":
+                    t_dir = -t_anim if direction == "ccw" else t_anim
+                    angles = ((tl_d - (t_dir / 6.0) * 360.0) % 360.0,)
+                else:
+                    osc = 0.5 - 0.5 * math.cos(2.0 * math.pi * t_anim / 4.2)
+                    angles = ((90.0 + osc * 180.0) % 360.0, (90.0 - osc * 180.0) % 360.0)
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+                for ang in angles:
+                    cg = QConicalGradient(sw / 2.0 - ox, sh / 2.0 - oy, ang)
+                    cg.setColorAt(0.0, _with_alpha(glint_c, 0.55 * level))
+                    cg.setColorAt(0.035, _with_alpha(glint_c, 0.0))
+                    cg.setColorAt(0.965, _with_alpha(glint_c, 0.0))
+                    cg.setColorAt(1.0, _with_alpha(glint_c, 0.55 * level))
+                    p.fillRect(self.rect(), QBrush(cg))
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
         elif style == "speed_lines":
             strip_l = strip_t / dpr
-            self._paint_speed_lines(p, accent, cfg.overlay_opacity, level, t_anim, ox, oy, sw, sh, strip_l)
+            retract = _smoothstep((fk - 0.15) / 0.65) if fk is not None else 0.0
+            self._paint_speed_lines(p, accent, cfg.overlay_opacity, level, t_anim, ox, oy, sw, sh, strip_l, retract)
         elif style == "sparkles":
             strip_l = strip_t / dpr
             burst = math.sin(math.pi * min(1.0, fk / 0.6)) if fk is not None else 0.0
             self._paint_sparkles(p, accent, cfg.overlay_opacity, level, t_anim, ox, oy, sw, sh, strip_l, burst)
+        elif style == "fireflies":
+            strip_l = strip_t / dpr
+            self._paint_fireflies(p, accent, cfg.overlay_opacity, level, t_anim, ox, oy, sw, sh, strip_l, fk)
+        elif style == "lanterns":
+            strip_l = strip_t / dpr
+            self._paint_lanterns(p, accent, cfg.overlay_opacity, level, t_anim, ox, oy, sw, sh, strip_l, fk)
+        elif style == "mist":
+            strip_l = strip_t / dpr
+            self._paint_mist(p, accent, cfg.overlay_opacity, level, t_anim, ox, oy, sw, sh, strip_l, fk)
+        elif style == "steady" and fk is not None:
+            # Finale distinct from "once": a soft shimmer expands from edge centers outward.
+            cx, cy = sw / 2.0 - ox, sh / 2.0 - oy
+            rad = max(1.0, math.hypot(sw, sh) * (0.15 + 0.55 * _smoothstep(fk / 0.65)))
+            band = QRadialGradient(cx, cy, rad)
+            peak = 0.35 * math.sin(math.pi * min(1.0, fk / 0.7))
+            band.setColorAt(0.0, _with_alpha(QColor(accent), 0.0))
+            band.setColorAt(0.75, _with_alpha(QColor("#FFFFFF"), peak * intensity))
+            band.setColorAt(1.0, _with_alpha(QColor(accent), 0.0))
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+            p.fillRect(self.rect(), QBrush(band))
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
         elif style == "fire":
-            self._apply_fire_tint(p, oy, sh)
-            self._paint_fire(p, level, prog, t_anim, ox, oy, sw, sh, strip_t / dpr, fk, cfg.overlay_opacity)
+            use_accent = bool(effect_option(cfg, "fire", "use_accent", False))
+            self._apply_fire_tint(p, oy, sh, accent if use_accent else None)
+            self._paint_fire(p, level, prog, t_anim, ox, oy, sw, sh, strip_t / dpr, fk,
+                             cfg.overlay_opacity, accent if use_accent else None)
+        elif style == "candle":
+            self._paint_candle(p, level, prog, t_anim, ox, oy, sw, sh, strip_t / dpr, fk,
+                               cfg.overlay_opacity)
         elif style in ART_STYLES:
             strip_l = strip_t / dpr
             self._paint_art(p, style, accent, cfg.overlay_opacity, level, prog,
                             ox, oy, sw, sh, strip_l, dpr, m.art_seed, fk)
         elif style == "vignette" and fk is not None:
-            # Finale: the dark edges lift and a soft light takes their place.
-            light = self._fx_glow.get((self._part, self.phys, self.screen_phys, accent, strip_t), self._part,
-                                      self.phys, self.screen_phys, float(strip_t), QColor(accent),
-                                      min(0.85, cfg.overlay_opacity * 1.6), None, dpr)
-            p.setOpacity(0.8 * math.sin(math.pi * min(1.0, fk / 0.8)) * intensity)
+            # Finale: matching dark-neutral exhale — soft charcoal/mist lift instead of
+            # an unrelated accent color.
+            light = self._fx_glow.get((self._part, self.phys, self.screen_phys, "#1E2228", strip_t), self._part,
+                                      self.phys, self.screen_phys, float(strip_t), QColor("#1E2228"),
+                                      min(0.85, cfg.overlay_opacity * 1.4), None, dpr)
+            p.setOpacity(0.55 * math.sin(math.pi * min(1.0, fk / 0.75)) * intensity)
             p.drawImage(QPointF(0, 0), light)
             p.setOpacity(1.0)
 
-    def _apply_fire_tint(self, p: QPainter, oy: float, sh: float) -> None:
+    def _paint_candle(
+        self, p: QPainter, level: float, prog: float, t: float, ox: float, oy: float,
+        sw: float, sh: float, strip_l: float, fk: Optional[float], base_opacity: float = 0.35,
+    ) -> None:
+        """Soft blurred vertical candle pillars burning down both side edges.
+        Finale: flame snuffs out at its exact last height and releases warm smoke."""
+        if strip_l <= 8.0 or sw <= 0.0 or sh <= 0.0 or level <= 0.001:
+            return
+        # Always keep the exact current/last burn height — never jump back during finale.
+        burn = max(0.0, min(1.0, prog))
+        wax_y = sh * (0.14 + 0.72 * burn)
+        wax_grad = QLinearGradient(0.0, -oy, 0.0, sh - oy)
+        wax_grad.setColorAt(0.0, QColor("#FFAA3B"))
+        wax_grad.setColorAt(1.0, QColor("#D96B1E"))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+        p.fillRect(self.rect(), QBrush(wax_grad))
+        mask = QLinearGradient(0.0, -oy, 0.0, sh - oy)
+        top_f = max(0.0, min(0.94, (wax_y - sh * 0.10) / sh))
+        mid_f = max(top_f + 0.02, min(0.99, (wax_y + sh * 0.04) / sh))
+        mask.setColorAt(0.0, QColor(0, 0, 0, 12))
+        mask.setColorAt(top_f, QColor(0, 0, 0, 22))
+        mask.setColorAt(mid_f, QColor(0, 0, 0, 185))
+        mask.setColorAt(1.0, QColor(0, 0, 0, 215))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        p.fillRect(self.rect(), QBrush(mask))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+        view = QRectF(ox - 48.0, oy - 48.0, self.width() + 96.0, self.height() + 96.0)
+        pillar_w = max(28.0, strip_l * 0.56)
+        cx_left = pillar_w * 0.42
+        cx_right = sw - pillar_w * 0.42
+
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(-ox, -oy)
+        p.setPen(Qt.PenStyle.NoPen)
+
+        # Seamless soft-blurred candle body: no hard rectangle top, no hard oval seam.
+        body_op = level * min(0.75, 0.30 + 0.72 * base_opacity)
+        for cx, edge_x, inner_x in ((cx_left, 0.0, pillar_w), (cx_right, sw, sw - pillar_w)):
+            left_x = min(edge_x, inner_x)
+            top_pad = 36.0
+            body_rect = QRectF(left_x, wax_y - top_pad, pillar_w, max(0.0, sh - wax_y + top_pad))
+            if body_rect.intersects(view):
+                # Draw in soft horizontal slices blended smoothly vertically at the top
+                # so the wax dissolves organically into the flame glow with zero seam.
+                hg = QLinearGradient(edge_x, wax_y, inner_x, wax_y)
+                hg.setColorAt(0.0, _with_alpha(QColor("#FFF0D2"), 0.56 * body_op))
+                hg.setColorAt(0.42, _with_alpha(QColor("#FFD096"), 0.38 * body_op))
+                hg.setColorAt(0.78, _with_alpha(QColor("#E89B4D"), 0.14 * body_op))
+                hg.setColorAt(1.0, _with_alpha(QColor("#E89B4D"), 0.0))
+                p.save()
+                # Soft curved vertical fade over the top of the candle body.
+                fade_h = 44.0
+                steps = 8
+                p.setBrush(QBrush(hg))
+                for s_i in range(steps):
+                    t0 = s_i / steps
+                    y0 = wax_y - 6.0 + t0 * fade_h
+                    slice_h = fade_h / steps + 0.8
+                    p.setOpacity(_smoothstep((t0 + 0.15) / 1.0))
+                    p.drawRect(QRectF(left_x, y0, pillar_w, slice_h))
+                p.setOpacity(1.0)
+                if sh > wax_y + fade_h - 6.0:
+                    p.drawRect(QRectF(left_x, wax_y - 6.0 + fade_h, pillar_w, sh - (wax_y - 6.0 + fade_h)))
+                p.restore()
+            # Soft diffused warm halo bridging the wax top and the flame base.
+            pool_r = pillar_w * 0.88
+            if QRectF(cx - pool_r, wax_y - pool_r, 2.0 * pool_r, 2.0 * pool_r).intersects(view):
+                pool = QRadialGradient(QPointF(cx, wax_y + 4.0), pool_r)
+                pool.setColorAt(0.0, _with_alpha(QColor("#FFE8B8"), 0.42 * body_op))
+                pool.setColorAt(0.45, _with_alpha(QColor("#FFB347"), 0.22 * body_op))
+                pool.setColorAt(1.0, _with_alpha(QColor("#FFB347"), 0.0))
+                p.setBrush(QBrush(pool))
+                p.drawEllipse(QPointF(cx, wax_y + 4.0), pool_r, pool_r * 0.72)
+
+        # Pure vertical teardrop flames with soft rounded bases (no hard diagonal cut).
+        flame_env = 1.0 if fk is None else max(0.0, 1.0 - _smoothstep(fk / 0.30))
+        if flame_env > 0.01:
+            fl_level = level * min(1.0, 0.46 + 1.15 * base_opacity) * flame_env
+            flick = 0.90 + 0.10 * math.sin(t * 7.2) + 0.05 * math.sin(t * 13.7 + 1.1)
+            sway = math.sin(t * 4.9) * min(5.0, strip_l * 0.06)
+            fw = max(14.0, strip_l * 0.22)
+            fh = max(36.0, strip_l * 0.92 * flick * (0.45 + 0.55 * flame_env))
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+            for bx in (cx_left, cx_right):
+                by = wax_y + 6.0
+                if not QRectF(bx - fw * 2.5, by - fh - 24.0, fw * 5.0, fh + 48.0).intersects(view):
+                    continue
+                # Soft base glow so the flame sits naturally inside the warm aura.
+                glow_r = fw * 1.9
+                bg = QRadialGradient(QPointF(bx, by - fh * 0.18), glow_r)
+                bg.setColorAt(0.0, _with_alpha(QColor("#FFD98A"), 0.46 * fl_level))
+                bg.setColorAt(0.5, _with_alpha(QColor("#FF8A2A"), 0.20 * fl_level))
+                bg.setColorAt(1.0, _with_alpha(QColor("#FF5A14"), 0.0))
+                p.setBrush(QBrush(bg))
+                p.drawEllipse(QPointF(bx, by - fh * 0.18), glow_r, glow_r * 1.15)
+                # Teardrop outer flame & hot inner core.
+                for stops, wk, hk in ((FIRE_STOPS, 1.0, 1.0), (FIRE_CORE_STOPS, 0.46, 0.52)):
+                    w_i, h_i = fw * wk, fh * hk
+                    tip_x, tip_y = bx + sway * hk, by - h_i
+                    path = QPainterPath()
+                    path.moveTo(bx, by + w_i * 0.18)
+                    path.cubicTo(bx - w_i * 0.95, by + w_i * 0.08,
+                                 bx - w_i * 0.72, by - h_i * 0.52,
+                                 tip_x, tip_y)
+                    path.cubicTo(bx + w_i * 0.72, by - h_i * 0.52,
+                                 bx + w_i * 0.95, by + w_i * 0.08,
+                                 bx, by + w_i * 0.18)
+                    path.closeSubpath()
+                    grad = QLinearGradient(QPointF(bx, by), QPointF(tip_x, tip_y))
+                    for pos, col, a in stops:
+                        grad.setColorAt(pos, _with_alpha(QColor(col), a * fl_level))
+                    p.setBrush(QBrush(grad))
+                    p.drawPath(path)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+        # Finale: soft curling puffs of warm-grey smoke rising from the EXACT last wick position.
+        if fk is not None and fk > 0.05:
+            sm_k = (fk - 0.05) / 0.95
+            smoke_c = QColor("#C8C2BC")
+            for cx, drift_sign in ((cx_left, 1.0), (cx_right, -1.0)):
+                for i in range(6):
+                    local = sm_k - i * 0.075
+                    if local <= 0.0 or local >= 1.0:
+                        continue
+                    rise = local * min(strip_l * 1.5, sh * 0.28)
+                    swirl = math.sin(local * 7.5 + i * 1.3) * (8.0 + local * 18.0) * drift_sign
+                    px = cx + drift_sign * local * 16.0 + swirl
+                    py = wax_y - rise
+                    r = (14.0 + local * 34.0) * max(0.7, strip_l / 120.0)
+                    bounds = QRectF(px - r, py - r, 2.0 * r, 2.0 * r)
+                    if not bounds.intersects(view):
+                        continue
+                    a = level * math.sin(math.pi * local) * (1.0 - local * 0.45) * 0.28
+                    grad = QRadialGradient(QPointF(px, py), r)
+                    grad.setColorAt(0.0, _with_alpha(smoke_c, a))
+                    grad.setColorAt(0.55, _with_alpha(smoke_c, a * 0.45))
+                    grad.setColorAt(1.0, _with_alpha(smoke_c, 0.0))
+                    p.setBrush(QBrush(grad))
+                    p.drawEllipse(QPointF(px, py), r, r)
+
+        p.restore()
+
+    def _apply_fire_tint(self, p: QPainter, oy: float, sh: float, accent: Optional[str] = None) -> None:
         """Recolor the base glow to embers: hotter and stronger towards the bottom."""
         tint = QLinearGradient(0.0, -oy, 0.0, sh - oy)
-        tint.setColorAt(0.0, QColor("#FF8C3A"))
-        tint.setColorAt(1.0, QColor(FIRE_GLOW))
+        if accent:
+            base = QColor(accent)
+            tint.setColorAt(0.0, _blend_qcolor(base, QColor("#FFFFFF"), 0.25))
+            tint.setColorAt(1.0, base)
+        else:
+            tint.setColorAt(0.0, QColor("#FF8C3A"))
+            tint.setColorAt(1.0, QColor(FIRE_GLOW))
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
         p.fillRect(self.rect(), QBrush(tint))
         fade = QLinearGradient(0.0, -oy, 0.0, sh - oy)
@@ -863,19 +1136,40 @@ class AmbientWindow(_OverlayBase):
 
     def _paint_fire(self, p: QPainter, level: float, prog: float, t: float, ox: float, oy: float,
                     sw: float, sh: float, strip_l: float, fk: Optional[float],
-                    base_opacity: float = 0.25) -> None:
+                    base_opacity: float = 0.25, accent: Optional[str] = None) -> None:
         """Flames along the bottom edge that climb the sides, plus rising embers.
         Additive blending, so overlapping tongues glow hotter in the middle."""
         if strip_l <= 8.0 or sw <= 0.0 or sh <= 0.0 or level <= 0.001:
             return
-        # Follows "Glow brightness" like every other effect: at the default 25% the
+        # Follows "Glow brightness" like every other effect: at the default 35% the
         # flames are see-through, so the taskbar and windows stay readable.
         level *= min(1.0, 0.35 + 1.3 * base_opacity)
         flare, ember_speed = 1.0, 1.0
-        if fk is not None:      # finale: one big flare, then the fire settles into embers
-            flare = (1.0 + 0.7 * math.sin(math.pi * min(1.0, fk / 0.45))) * (1.0 - 0.85 * _smoothstep((fk - 0.35) / 0.45))
-            ember_speed = 2.2
+        max_h_mul = 1.4
+        if fk is not None:      # finale: one taller flare, then the fire settles into embers
+            flare = (1.0 + 1.35 * math.sin(math.pi * min(1.0, fk / 0.50))) * (1.0 - 0.85 * _smoothstep((fk - 0.40) / 0.45))
+            ember_speed = 2.4
+            max_h_mul = 2.0
         hmul = fire_height(prog) * flare
+        if accent:
+            ac = QColor(accent)
+            hot = _blend_qcolor(ac, QColor("#FFFFFF"), 0.55)
+            deep = _blend_qcolor(ac, QColor("#0E1018"), 0.45)
+            flame_stops = (
+                (0.0, hot.name(), 0.62),
+                (0.3, _blend_qcolor(ac, hot, 0.4).name(), 0.55),
+                (0.65, ac.name(), 0.30),
+                (1.0, deep.name(), 0.0),
+            )
+            core_stops = (
+                (0.0, _blend_qcolor(ac, QColor("#FFFFFF"), 0.78).name(), 0.45),
+                (0.5, hot.name(), 0.30),
+                (1.0, ac.name(), 0.0),
+            )
+            ember_c = hot
+        else:
+            flame_stops, core_stops = FIRE_STOPS, FIRE_CORE_STOPS
+            ember_c = QColor("#FFC468")
         view = QRectF(ox - 4.0, oy - 4.0, self.width() + 8.0, self.height() + 8.0)
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -891,7 +1185,7 @@ class AmbientWindow(_OverlayBase):
                          abs(dx * h) + 2 * w + 2 * abs(sway) + h * 0.8, abs(dy * h) + 2 * w + 2 * abs(sway) + h * 0.8)
             if not box.intersects(view):
                 return
-            for stops, wk, hk in ((FIRE_STOPS, 1.0, 1.0), (FIRE_CORE_STOPS, 0.45, 0.5)):   # flame + hot core
+            for stops, wk, hk in ((flame_stops, 1.0, 1.0), (core_stops, 0.45, 0.5)):   # flame + hot core
                 path, tip = _flame_path(bx, by, dx, dy, w * wk, h * hk, sway * hk, lean)
                 grad = QLinearGradient(QPointF(bx, by), tip)
                 for pos, col, a in stops:
@@ -904,7 +1198,7 @@ class AmbientWindow(_OverlayBase):
             flick = 0.80 + 0.16 * math.sin(t * sp * 2.0 * math.pi + ph) + 0.06 * math.sin(t * sp * 5.3 + 2.0 * ph)
             h = strip_l * 0.8 * hf * hmul * flick       # lower at the bottom (taskbar)
             w = base_w * (0.75 + 0.45 * hf)
-            flame(u * sw, sh, 0.0, -1.0, w, min(h, strip_l * 1.4), w * 0.45 * math.sin(t * sp * 3.1 + ph), (0.0, 0.0))
+            flame(u * sw, sh, 0.0, -1.0, w, min(h, strip_l * max_h_mul), w * 0.45 * math.sin(t * sp * 3.1 + ph), (0.0, 0.0))
         side_w = max(16.0, sh * FIRE_SIDE_REACH / 16.0 * 2.6)
         for v, hf, sp, ph in _FIRE_SIDE:
             reach = (1.0 - v / FIRE_SIDE_REACH) ** 0.8          # flames get smaller further up
@@ -916,7 +1210,6 @@ class AmbientWindow(_OverlayBase):
             flame(0.0, y, 1.0, 0.0, w, h, sway, (0.0, -0.35))
             flame(sw, y, -1.0, 0.0, w, h, -sway, (0.0, -0.35))
 
-        ember_c = QColor("#FFC468")
         for u, sp, ph, size, drift in _FIRE_EMBERS:
             local = (t * sp * 0.45 * ember_speed + ph) % 1.0
             x = u * sw + drift * 16.0 * math.sin(local * 7.0 + ph * 6.0)
@@ -931,6 +1224,15 @@ class AmbientWindow(_OverlayBase):
             p.drawEllipse(QPointF(x, y), size * 2.6, size * 2.6)
             p.setBrush(_with_alpha(ember_c, a))
             p.drawEllipse(QPointF(x, y), size, size)
+        if fk is not None:
+            # Subtle warm rim glow on the glass during the fire flare.
+            rim_a = level * 0.20 * math.sin(math.pi * min(1.0, fk / 0.55))
+            if rim_a > 0.01:
+                rim = QLinearGradient(0.0, sh, 0.0, sh - strip_l * 1.6)
+                rim.setColorAt(0.0, _with_alpha(ember_c, rim_a))
+                rim.setColorAt(1.0, _with_alpha(ember_c, 0.0))
+                p.setBrush(QBrush(rim))
+                p.drawRect(QRectF(0.0, sh - strip_l * 1.6, sw, strip_l * 1.6))
         p.restore()
 
     def _global_frame(self, dpr: float) -> tuple[float, float, float, float]:
@@ -976,7 +1278,7 @@ class AmbientWindow(_OverlayBase):
             v = (_smoothstep(k), 1.0, 1.0 - _smoothstep(k), 0.0)[int(phase)]
             return 0.10 + 0.90 * v
         if style in MASK_EDGE_STYLES or style in ART_STYLES or style in (
-                "speed_lines", "sparkles", "vignette"):
+                "speed_lines", "sparkles", "fireflies", "lanterns", "mist", "prism", "candle", "vignette"):
             return 1.0
         breath = 0.5 + 0.5 * math.sin(2 * math.pi * t / EDGE_BREATH_S)
         return 0.65 + 0.35 * breath
@@ -990,18 +1292,24 @@ class AmbientWindow(_OverlayBase):
     def _build_spatial_mask(
         style: str, t: float, prog: float, ox: float, oy: float, sw: float, sh: float,
         corner: str = "bottom_right", fk: Optional[float] = None,
+        direction: str = "cw", dwell_s: float = EYE_DWELL_S,
     ) -> Optional[QBrush]:
         """The effect's alpha mask; during the finale each style ends in its own way
         and then merges into a fully lit frame (which the finale level fades out)."""
         base = AmbientWindow._base_spatial_mask
         if fk is None:
-            return base(style, t, prog, ox, oy, sw, sh, corner)
+            return base(style, t, prog, ox, oy, sw, sh, corner, direction, dwell_s)
         lift = _smoothstep((fk - 0.25) / 0.35)
         if style == "perimeter":
             # The spent border refills clockwise from the top-left, then glows whole.
-            brush = base(style, t, 1.0 - _smoothstep(fk / 0.5), ox, oy, sw, sh, corner)
-            lift = 0.0
-        elif style == "hourglass":
+            brush = base(style, t, 1.0 - _smoothstep(fk / 0.5), ox, oy, sw, sh, corner, direction, dwell_s)
+            return brush
+        if style == "enso":
+            # The open Zen brush gap closes into a complete serene circle, then dissolves.
+            rem = _smoothstep(fk / 0.55)
+            return AmbientWindow._lift_mask(
+                base(style, t, 0.90 + 0.10 * rem, ox, oy, sw, sh, corner, direction, dwell_s), rem * 0.6)
+        if style == "hourglass":
             # Full glass; one bright shine rises from the bottom to the top.
             y = sh * (1.0 - min(1.0, fk / 0.55))
             soft = max(1.0, sh * 0.08)
@@ -1011,10 +1319,43 @@ class AmbientWindow(_OverlayBase):
                 a = 0.75 + 0.25 * math.exp(-((f * sh - y) / soft) ** 2)
                 grad.setColorAt(f, QColor(0, 0, 0, int(255 * a)))
             return QBrush(grad)
-        elif style == "sunset":
+        if style == "sunset":
             brush = base(style, t, prog * (1.0 - _smoothstep(fk / 0.6)), ox, oy, sw, sh, corner)
-        elif style == "corners":
-            # All four corners light at once and grow along the edges until they meet.
+        elif style == "tide":
+            # One long calm ebb sliding gently back down toward the bottom edge.
+            ebb = 1.0 - _smoothstep(fk / 0.85)
+            grad = QLinearGradient(0.0, -oy, 0.0, sh - oy)
+            for i in range(17):
+                f = i / 16
+                a = max(0.05, (f ** 1.6) * (0.35 + 0.65 * ebb))
+                grad.setColorAt(f, QColor(0, 0, 0, int(255 * min(1.0, a))))
+            return QBrush(grad)
+        elif style == "wave":
+            # Guaranteed calm final wave rising bottom → top (never trapped in dark gap).
+            yc = sh * (1.15 - 1.35 * _smoothstep(fk / 0.65))
+            sigma = max(1.0, sh * 0.24)
+            grad = QLinearGradient(0.0, -oy, 0.0, sh - oy)
+            for i in range(25):
+                f = i / 24
+                a = 0.14 + 0.86 * math.exp(-((f * sh - yc) / sigma) ** 2)
+                grad.setColorAt(f, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
+            brush = QBrush(grad)
+        elif style == "ripple":
+            # One broad celebratory ring expanding gently from the panel corner.
+            cx0 = 0.0 if corner.endswith("left") else sw
+            cy0 = 0.0 if corner.startswith("top") else sh
+            radius = max(1.0, math.hypot(sw, sh))
+            r_wave = _smoothstep(fk / 0.72) * 1.15
+            grad = QRadialGradient(cx0 - ox, cy0 - oy, radius)
+            for i in range(49):
+                f = i / 48
+                ring = math.exp(-((f - r_wave) / 0.14) ** 2)
+                a = 0.12 + 0.88 * ring
+                grad.setColorAt(f, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
+            brush = QBrush(grad)
+        elif style in ("corners", "eye_path"):
+            # All four corners bloom calmly together and meet along the edges.
+            # (For eye_path this avoids whipping the eyes rapidly around the screen.)
             cx, cy = sw / 2.0 - ox, sh / 2.0 - oy
             tl = AmbientWindow._tl_angle_deg(sw, sh)
             tr = math.degrees(math.atan2(sh / 2.0, sw / 2.0))
@@ -1024,6 +1365,18 @@ class AmbientWindow(_OverlayBase):
             for i in range(49):
                 pos = i / 48
                 a = max(math.exp(-((min(abs(pos - c), 1.0 - abs(pos - c)) / spread) ** 2)) for c in centers)
+                grad.setColorAt(pos, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
+            return QBrush(grad)
+        elif style == "twins":
+            # Finale: both bouncing beams meet symmetrically and bloom into full frame.
+            cx, cy = sw / 2.0 - ox, sh / 2.0 - oy
+            spread = 0.09 + 0.48 * _smoothstep(fk / 0.6)
+            grad = QConicalGradient(cx, cy, 0.0)
+            for i in range(65):
+                pos = i / 64
+                d_top = min(abs(pos - 0.25), 1.0 - abs(pos - 0.25))
+                d_bot = min(abs(pos - 0.75), 1.0 - abs(pos - 0.75))
+                a = max(math.exp(-((d_top / spread) ** 2)), math.exp(-((d_bot / spread) ** 2)))
                 grad.setColorAt(pos, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
             return QBrush(grad)
         elif style == "pendulum":
@@ -1036,8 +1389,8 @@ class AmbientWindow(_OverlayBase):
             brush = QBrush(grad)
             lift = _smoothstep((fk - 0.2) / 0.3)
         else:
-            # runner, spinner, eye path, wave, ripple: already sped up by the time warp.
-            brush = base(style, t, prog, ox, oy, sw, sh, corner)
+            # runner, spinner: already sped up by the time warp.
+            brush = base(style, t, prog, ox, oy, sw, sh, corner, direction, dwell_s)
         return AmbientWindow._lift_mask(brush, lift)
 
     @staticmethod
@@ -1056,11 +1409,12 @@ class AmbientWindow(_OverlayBase):
     @staticmethod
     def _base_spatial_mask(
         style: str, t: float, prog: float, ox: float, oy: float, sw: float, sh: float,
-        corner: str = "bottom_right",
+        corner: str = "bottom_right", direction: str = "cw", dwell_s: float = EYE_DWELL_S,
     ) -> Optional[QBrush]:
         if style == "wave":
             ph = (t % 4.5) / 3.0
-            yc = (ph * 1.4 - 0.2) * sh
+            span = (1.2 - ph * 1.4) if direction == "up" else (ph * 1.4 - 0.2)
+            yc = span * sh
             sigma = max(1.0, sh * 0.22)
             wave_env = 1.0 if ph <= 1.0 else max(0.0, 1.0 - (ph - 1.0) / 0.2)
             # Global vertical gradient shared by all four windows → zero seam at y = t.
@@ -1100,6 +1454,17 @@ class AmbientWindow(_OverlayBase):
                 grad.setColorAt(f, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
             return QBrush(grad)
 
+        if style == "tide":
+            # Calm tidal swell along the bottom rising and falling softly like a shoreline.
+            swell = 0.5 + 0.5 * math.sin(2.0 * math.pi * t / 7.5)
+            shore = 0.28 + 0.44 * swell
+            grad = QLinearGradient(0.0, -oy, 0.0, sh - oy)
+            for i in range(25):
+                f = i / 24
+                a = 0.06 + 0.94 * (_smoothstep((f - (1.0 - shore)) / max(0.18, shore)) ** 1.35)
+                grad.setColorAt(f, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
+            return QBrush(grad)
+
         if style == "ripple":
             # Rings travelling outward from the corner that holds the countdown.
             cx0 = 0.0 if corner.endswith("left") else sw
@@ -1133,6 +1498,28 @@ class AmbientWindow(_OverlayBase):
         cx, cy = sw / 2.0 - ox, sh / 2.0 - oy
         tl_deg = AmbientWindow._tl_angle_deg(sw, sh)
 
+        if style == "enso":
+            # Organic Zen brush circle: anchored cleanly at the top-left corner with a
+            # subtle rounded start (origin_soft) and a soft feathered moving tip (head_soft).
+            sweep = max(0.02, min(1.0, prog * 0.92))
+            if sweep >= 0.995:
+                return None
+            grad = QConicalGradient(cx, cy, tl_deg)
+            origin_soft = 0.018
+            head_soft = 0.055
+            steps = 96
+            for i in range(steps + 1):
+                pos = i / steps
+                painted = pos if direction == "ccw" else (1.0 - pos)
+                if painted <= sweep:
+                    head = _smoothstep((sweep - painted) / head_soft) if sweep < 0.98 else 1.0
+                    tail = _smoothstep(painted / origin_soft) if sweep < 0.98 else 1.0
+                    a = 0.05 + 0.95 * min(head, tail)
+                else:
+                    a = 0.05
+                grad.setColorAt(pos, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
+            return QBrush(grad)
+
         if style == "perimeter":
             rem = max(0.0, min(1.0, 1.0 - prog))
             if rem >= 0.999:
@@ -1141,21 +1528,45 @@ class AmbientWindow(_OverlayBase):
                 return QBrush(QColor(0, 0, 0, 0))
             grad = QConicalGradient(cx, cy, tl_deg)
             # Clockwise from TL = decreasing Qt angle = pos going 1.0 -> 0.0.
-            soft = 0.025
+            # Tight rounded feather right at the top-left corner (origin_soft) plus a
+            # smooth receding front (head_soft) so it clearly starts in the corner.
+            origin_soft = 0.016
+            head_soft = 0.045
             cut = 1.0 - rem
-            if cut > soft:
-                grad.setColorAt(0.0, QColor(0, 0, 0, 0))
-                grad.setColorAt(cut - soft, QColor(0, 0, 0, 0))
-                grad.setColorAt(cut, QColor(0, 0, 0, 255))
-            else:
-                a0 = int(255 * (1.0 - cut / soft))
-                grad.setColorAt(0.0, QColor(0, 0, 0, a0))
-                grad.setColorAt(cut, QColor(0, 0, 0, 255))
-            grad.setColorAt(1.0, QColor(0, 0, 0, 255))
+            steps = 96
+            for i in range(steps + 1):
+                pos = i / steps
+                p_dir = (1.0 - pos) if direction == "ccw" else pos
+                if p_dir <= cut - head_soft:
+                    a = 0.0
+                elif p_dir < cut:
+                    a = _smoothstep((p_dir - (cut - head_soft)) / head_soft)
+                else:
+                    tail = _smoothstep((1.0 - p_dir) / origin_soft) if cut > 0.01 else 1.0
+                    a = tail if cut > 0.01 else 1.0
+                grad.setColorAt(pos, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
+            return QBrush(grad)
+
+        if style == "twins":
+            # Two symmetric beams travelling toward each other, meeting at top/bottom,
+            # and smoothly bouncing back in opposite directions.
+            osc = 0.5 - 0.5 * math.cos(2.0 * math.pi * t / 4.2)  # 0..1..0
+            p1 = (0.25 + osc * 0.5) % 1.0
+            p2 = (0.25 - osc * 0.5) % 1.0
+            spread = 0.075
+            grad = QConicalGradient(cx, cy, 0.0)
+            for i in range(73):
+                pos = i / 72
+                d1 = min(abs(pos - p1), 1.0 - abs(pos - p1))
+                d2 = min(abs(pos - p2), 1.0 - abs(pos - p2))
+                g = min(1.0, math.exp(-((d1 / spread) ** 2)) + math.exp(-((d2 / spread) ** 2)))
+                a = 0.08 + 0.92 * g
+                grad.setColorAt(pos, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
             return QBrush(grad)
 
         if style == "runner":
-            head_deg = (tl_deg - (t / 6.0) * 360.0) % 360.0
+            t_dir = -t if direction == "ccw" else t
+            head_deg = (tl_deg - (t_dir / 6.0) * 360.0) % 360.0
             grad = QConicalGradient(cx, cy, head_deg)
             tail = 0.30
             lead = 0.04
@@ -1172,11 +1583,11 @@ class AmbientWindow(_OverlayBase):
             return QBrush(grad)
 
         if style == "spinner":
-            # Dual opposing elastic arcs: both head and tail always glide clockwise,
-            # while phase lag makes each arc smoothly expand and contract like a loader.
+            # Dual opposing elastic arcs: both head and tail glide in the chosen direction.
+            t_dir = -t if direction == "ccw" else t
             ph = 2.0 * math.pi * t / 2.8
-            head_turn = t * 0.30 + 0.095 * math.sin(ph)
-            tail_turn = t * 0.30 + 0.095 * math.sin(ph - 1.15) - 0.16
+            head_turn = t_dir * 0.30 + 0.095 * math.sin(ph)
+            tail_turn = t_dir * 0.30 + 0.095 * math.sin(ph - 1.15) - 0.16
             arc_len = (head_turn - tail_turn) % 1.0
             heads = ((-head_turn) % 1.0, (-(head_turn + 0.5)) % 1.0)
             soft = 0.028
@@ -1202,14 +1613,17 @@ class AmbientWindow(_OverlayBase):
                 grad.setColorAt(pos, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
             return QBrush(grad)
         if style == "eye_path":
-            # One small light that travels TL → TR → BR → BL and rests in each corner,
+            # One small light that travels between corners and rests in each corner,
             # so the eyes have something to follow (a simple eye-movement exercise).
             tr_deg = math.degrees(math.atan2(sh / 2.0, sw / 2.0))
-            stops_deg = (tl_deg, tr_deg, -tr_deg, -tl_deg, tl_deg - 360.0)
-            seg = EYE_MOVE_S + EYE_DWELL_S
+            if direction == "ccw":
+                stops_deg = (tl_deg, -tl_deg, -tr_deg, tr_deg, tl_deg + 360.0)
+            else:
+                stops_deg = (tl_deg, tr_deg, -tr_deg, -tl_deg, tl_deg - 360.0)
+            seg = EYE_MOVE_S + max(0.5, dwell_s)
             idx, k = divmod(t % (4.0 * seg), seg)
             idx = int(idx)
-            move = _smoothstep((k - EYE_DWELL_S) / EYE_MOVE_S) if k > EYE_DWELL_S else 0.0
+            move = _smoothstep((k - max(0.5, dwell_s)) / EYE_MOVE_S) if k > max(0.5, dwell_s) else 0.0
             head = (stops_deg[idx] + (stops_deg[idx + 1] - stops_deg[idx]) * move) % 360.0
             grad = QConicalGradient(cx, cy, head)
             width = 0.028
@@ -1266,24 +1680,75 @@ class AmbientWindow(_OverlayBase):
             grad.setColorAt(pos, QColor.fromHslF(hue, s, l))
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
         p.fillRect(self.rect(), QBrush(grad))
+        # Subtle second counter-drifting veil for multi-layer aurora depth.
+        rot2 = (-t / 17.0 * 360.0 + 140.0) % 360.0
+        veil = QConicalGradient(sw / 2.0 - ox, sh / 2.0 - oy, rot2)
+        for i in range(stops + 1):
+            pos = i / stops
+            hue2 = (h - 0.11 * math.cos(2.0 * math.pi * pos)) % 1.0
+            c2 = QColor.fromHslF(hue2, s, min(0.76, l + 0.06))
+            c2.setAlphaF(0.32)
+            veil.setColorAt(pos, c2)
+        p.fillRect(self.rect(), QBrush(veil))
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
-    def _apply_warmup_tint(self, p: QPainter, accent: str, prog: float) -> None:
+    def _apply_prism_tint(
+        self, p: QPainter, accent: str, t: float, ox: float, oy: float, sw: float, sh: float,
+        fk: Optional[float] = None,
+    ) -> None:
+        """Almost-static soft iridescent light bands along the edges (calmer than aurora)."""
+        base = QColor(accent)
+        h = base.hueF()
+        if h < 0:
+            h = 0.55
+        s = max(0.38, min(0.72, base.saturationF()))
+        l = max(0.56, min(0.76, base.lightnessF()))
+        spread = 0.16 * (1.0 - _smoothstep(fk / 0.7)) if fk is not None else 0.16
+        drift = 0.03 * math.sin(2.0 * math.pi * t / 18.0)
+        grad = QLinearGradient(-ox, -oy, sw - ox, sh - oy)
+        for i in range(9):
+            pos = i / 8
+            hue = (h + spread * math.sin(math.pi * (pos + drift))) % 1.0
+            grad.setColorAt(pos, QColor.fromHslF(hue, s, l))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+        p.fillRect(self.rect(), QBrush(grad))
+        # Soft secondary refraction band shifted diagonally for subtle optical depth.
+        grad2 = QLinearGradient(sw - ox, -oy, -ox, sh - oy)
+        for i in range(7):
+            pos = i / 6
+            hue2 = (h - spread * 0.7 * math.cos(math.pi * (pos - drift * 0.8))) % 1.0
+            c2 = QColor.fromHslF(hue2, s, min(0.80, l + 0.05))
+            c2.setAlphaF(0.28)
+            grad2.setColorAt(pos, c2)
+        p.fillRect(self.rect(), QBrush(grad2))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+    def _apply_warmup_tint(self, p: QPainter, accent: str, prog: float,
+                           oy: float = 0.0, sh: float = 1.0) -> None:
         cool = QColor(accent)
         amber = QColor("#FFB347")
         coral = QColor("#E5616B")
         c = _blend_qcolor(cool, amber, prog * 2.0) if prog < 0.5 else _blend_qcolor(amber, coral, (prog - 0.5) * 2.0)
+        # Subtle sky temperature depth: slightly cooler aloft, warmer at the bottom.
+        grad = QLinearGradient(0.0, -oy, 0.0, max(1.0, sh) - oy)
+        grad.setColorAt(0.0, _blend_qcolor(c, cool, 0.25))
+        grad.setColorAt(1.0, _blend_qcolor(c, QColor("#FFD08A"), 0.22))
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
-        p.fillRect(self.rect(), c)
+        p.fillRect(self.rect(), QBrush(grad))
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
-    def _apply_sunset_tint(self, p: QPainter, accent: str, prog: float) -> None:
+    def _apply_sunset_tint(self, p: QPainter, accent: str, prog: float,
+                           oy: float = 0.0, sh: float = 1.0) -> None:
         start = QColor(accent)
         gold = QColor("#FF9A3C")
         dusk = QColor("#C8416A")
-        c = _blend_qcolor(start, gold, prog * 2.0) if prog < 0.5 else _blend_qcolor(gold, dusk, (prog - 0.5) * 2.0)
+        top_c = _blend_qcolor(start, dusk, 0.35 + 0.55 * prog)
+        bot_c = _blend_qcolor(start, gold, prog * 2.0) if prog < 0.5 else _blend_qcolor(gold, dusk, (prog - 0.5) * 1.1)
+        grad = QLinearGradient(0.0, -oy, 0.0, max(1.0, sh) - oy)
+        grad.setColorAt(0.0, top_c)
+        grad.setColorAt(1.0, _blend_qcolor(bot_c, QColor("#FFC07A"), 0.25))
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
-        p.fillRect(self.rect(), c)
+        p.fillRect(self.rect(), QBrush(grad))
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
     def _paint_art(
@@ -1307,56 +1772,116 @@ class AmbientWindow(_OverlayBase):
                     segs.append(seg)
             self._art_segs = segs
             self._art_births = [seg[0] for seg in segs]
-            img = QImage(max(1, self.phys[0]), max(1, self.phys[1]), QImage.Format.Format_ARGB32_Premultiplied)
-            img.setDevicePixelRatio(dpr)
-            img.fill(0)
-            self._art_img = img
+            halo_img = QImage(max(1, self.phys[0]), max(1, self.phys[1]), QImage.Format.Format_ARGB32_Premultiplied)
+            halo_img.setDevicePixelRatio(dpr)
+            halo_img.fill(0)
+            core_img = QImage(max(1, self.phys[0]), max(1, self.phys[1]), QImage.Format.Format_ARGB32_Premultiplied)
+            core_img.setDevicePixelRatio(dpr)
+            core_img.fill(0)
+            self._art_halo_img = halo_img
+            self._art_core_img = core_img
             self._art_drawn = 0
             self._art_key = key
-        img = self._art_img
-        if img is None:
+        halo_img = self._art_halo_img
+        core_img = self._art_core_img
+        if halo_img is None or core_img is None:
             return
         upto = bisect.bisect_right(self._art_births, art_growth(prog))
         if upto < self._art_drawn:          # progress went back (new preview): start over
-            img.fill(0)
+            halo_img.fill(0)
+            core_img.fill(0)
             self._art_drawn = 0
         if upto > self._art_drawn:
             halo_c, core_c = art_colors(style, QColor(accent))
             if style == "roots":
-                # Opaque bark with a dark outline: overlapping strokes do not add up into
-                # beads, and a root drawn later covers the ones below it (woven look).
-                # Transparency is applied once, when the image is drawn.
-                halo_scale = 1.7
+                # Separate halo and core layers so incremental frame batches NEVER
+                # stamp dark rounded halo caps across the previous frame's light core.
+                # Keep alphas airy/translucent to match frost and fire.
+                halo_c = _with_alpha(halo_c, 0.26)
+                core_c = _with_alpha(core_c, 0.62)
+                halo_scale = 2.0
             else:
-                gain = min(1.0, 0.55 + 0.9 * base_opacity)
-                halo_c = _with_alpha(halo_c, 0.20 * gain)
-                core_c = _with_alpha(core_c, 0.85 * gain)
-                halo_scale = 3.2
-            ip = QPainter(img)
-            ip.setRenderHint(QPainter.RenderHint.Antialiasing)
-            ip.translate(-ox, -oy)
-            halo_pen = QPen(halo_c)
-            halo_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            core_pen = QPen(core_c)
-            core_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                gain = min(1.0, 0.72 + 0.9 * base_opacity)
+                halo_c = _with_alpha(halo_c, 0.30 * gain)
+                core_c = _with_alpha(core_c, 0.96 * gain)
+                halo_scale = 3.4
             batch = self._art_segs[self._art_drawn:upto]
-            for pen, scale in ((halo_pen, halo_scale), (core_pen, 1.0)):   # halos first, cores on top
+            for target_img, col, scale in ((halo_img, halo_c, halo_scale), (core_img, core_c, 1.0)):
+                ip = QPainter(target_img)
+                ip.setRenderHint(QPainter.RenderHint.Antialiasing)
+                ip.translate(-ox, -oy)
+                pen = QPen(col)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                 for _b, x1, y1, x2, y2, w in batch:
                     pen.setWidthF(w * scale)
                     ip.setPen(pen)
                     ip.drawLine(QPointF(x1, y1), QPointF(x2, y2))
-            ip.end()
+                ip.end()
             self._art_drawn = upto
         if fk is not None and style == "frost":
-            # Finale: the frost melts — it fades while sliding down like thaw water.
-            melt = _smoothstep(fk / 0.6)
-            p.setOpacity(level * (1.0 - melt))
-            p.drawImage(QPointF(0, 10.0 * melt * melt), img)
+            # Finale: the actual frost crystals shatter like broken glass — slices
+            # break apart visibly while bright crystalline fracture flashes run
+            # along the real frost needles, then everything dissolves away.
+            shatter = _smoothstep((fk - 0.08) / 0.62)
+            fade_out = 1.0 - _smoothstep((fk - 0.32) / 0.62)
+            w_l, h_l = float(self.width()), float(self.height())
+            iw, ih = float(core_img.width()), float(core_img.height())
+            n_shards = 14
+            p.setOpacity(level * fade_out)
+            if self._part in ("top", "bottom"):
+                slice_w = w_l / n_shards
+                src_w = iw / n_shards
+                for i in range(n_shards):
+                    dx = ((i % 3) - 1) * 14.0 * shatter
+                    dy = (18.0 + (i % 4) * 11.0) * shatter * (1.0 if self._part == "top" else -1.0)
+                    src = QRectF(i * src_w, 0.0, src_w, ih)
+                    dst = QRectF(i * slice_w + dx, dy, slice_w + 0.5, h_l)
+                    p.drawImage(dst, halo_img, src)
+                    p.drawImage(dst, core_img, src)
+            else:
+                slice_h = h_l / n_shards
+                src_h = ih / n_shards
+                for i in range(n_shards):
+                    dx = (16.0 + (i % 3) * 10.0) * shatter * (1.0 if self._part == "left" else -1.0)
+                    dy = ((i % 3) - 1) * 12.0 * shatter + 14.0 * shatter
+                    src = QRectF(0.0, i * src_h, iw, src_h)
+                    dst = QRectF(dx, i * slice_h + dy, w_l, slice_h + 0.5)
+                    p.drawImage(dst, halo_img, src)
+                    p.drawImage(dst, core_img, src)
             p.setOpacity(1.0)
+            # Strong crisp white-ice fracture flash along actual frost segments.
+            flash = math.sin(math.pi * min(1.0, fk / 0.55))
+            glint_a = min(1.0, level * flash * 1.35)
+            if glint_a > 0.03 and self._art_segs:
+                ice_c = _blend_qcolor(QColor(accent), QColor("#FFFFFF"), 0.90)
+                p.save()
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                p.translate(-ox, -oy)
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+                pen = QPen(_with_alpha(ice_c, glint_a), 2.0)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                stride = max(1, len(self._art_segs) // 160)
+                grown = art_growth(prog)
+                for seg in self._art_segs[::stride]:
+                    _b, x1, y1, x2, y2, sw_seg = seg
+                    if _b > grown:
+                        continue
+                    pen.setWidthF(max(1.2, sw_seg * 1.65))
+                    p.setPen(pen)
+                    p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+                p.restore()
             return
-        p.setOpacity(level * (min(0.9, 0.45 + 0.9 * base_opacity) if style == "roots" else 1.0))
-        p.drawImage(QPointF(0, 0), img)
-        p.setOpacity(1.0)
+        if style == "roots":
+            op = level * min(0.65, 0.28 + 0.72 * base_opacity)
+            p.setOpacity(op)
+            p.drawImage(QPointF(0, 0), halo_img)
+            p.drawImage(QPointF(0, 0), core_img)
+            p.setOpacity(1.0)
+        else:
+            p.setOpacity(level)
+            p.drawImage(QPointF(0, 0), halo_img)
+            p.drawImage(QPointF(0, 0), core_img)
+            p.setOpacity(1.0)
         if fk is not None and style == "roots":
             self._paint_blossoms(p, accent, level, prog, fk, ox, oy, sw, sh, strip_l, seed)
 
@@ -1396,6 +1921,7 @@ class AmbientWindow(_OverlayBase):
     def _paint_speed_lines(
         self, p: QPainter, accent: str, base_opacity: float, level: float,
         t: float, ox: float, oy: float, sw: float, sh: float, strip_l: float,
+        retract: float = 0.0,
     ) -> None:
         """Delicate radial speed lines fading inward from the screen edges.
 
@@ -1443,7 +1969,7 @@ class AmbientWindow(_OverlayBase):
             max_s = strip_l * corner_boost
 
             pulse = 0.5 + 0.5 * math.sin(2.0 * math.pi * t * speed * 0.55 + phase)
-            length = max_s * len_frac * (0.68 + 0.32 * pulse)
+            length = max_s * len_frac * (0.68 + 0.32 * pulse) * max(0.0, 1.0 - retract)
             # Soft cap keeps rays inside the strip rectangle (corners have depth = strip_l on both axes).
             cap_x = (strip_l * 0.96) / abs(inx) if abs(inx) > 1e-6 else float("inf")
             cap_y = (strip_l * 0.96) / abs(iny) if abs(iny) > 1e-6 else float("inf")
@@ -1537,7 +2063,7 @@ class AmbientWindow(_OverlayBase):
 
             r_base = max(4.5, min(20.0, strip_l * size_norm))
             r = r_base * (0.65 + 0.45 * math.sin(math.pi * life))
-            r_halo = r * 2.1
+            r_halo = r * 2.8
 
             # Safe inward distance keeps halo cleanly inside the strip depth.
             pad = min(strip_l * 0.48, r_halo * 0.72)
@@ -1558,20 +2084,21 @@ class AmbientWindow(_OverlayBase):
             if not bounds.intersects(view):
                 continue
 
-            # Soft outer luminous halo.
+            # Soft outer luminous halo (extra-feathered for dreamy sparkles).
             rad = QRadialGradient(QPointF(gx, gy), r_halo)
-            rad.setColorAt(0.0, _with_alpha(halo_c, alpha * 0.52))
-            rad.setColorAt(0.45, _with_alpha(accent_c, alpha * 0.22))
+            rad.setColorAt(0.0, _with_alpha(halo_c, alpha * 0.46))
+            rad.setColorAt(0.38, _with_alpha(accent_c, alpha * 0.22))
+            rad.setColorAt(0.75, _with_alpha(accent_c, alpha * 0.06))
             rad.setColorAt(1.0, _with_alpha(accent_c, 0.0))
             p.setBrush(QBrush(rad))
             p.drawEllipse(QPointF(gx, gy), r_halo, r_halo)
 
             if is_star:
-                # Classic curved 4-point starlight sparkle.
+                # Soft-feathered 4-point starlight sparkle (gradient fill instead of crisp hard edge).
                 p.save()
                 p.translate(gx, gy)
                 p.rotate(rot_dir * 18.0 * (life - 0.5))
-                w = r * 0.20
+                w = r * 0.28
                 star = QPainterPath()
                 star.moveTo(0.0, -r)
                 star.quadTo(w, -w, r, 0.0)
@@ -1579,17 +2106,177 @@ class AmbientWindow(_OverlayBase):
                 star.quadTo(-w, w, -r, 0.0)
                 star.quadTo(-w, -w, 0.0, -r)
                 star.closeSubpath()
-                p.setBrush(_with_alpha(core_c, alpha * 0.92))
+                star_grad = QRadialGradient(QPointF(0.0, 0.0), r)
+                star_grad.setColorAt(0.0, _with_alpha(core_c, alpha * 0.58))
+                star_grad.setColorAt(0.45, _with_alpha(halo_c, alpha * 0.30))
+                star_grad.setColorAt(1.0, _with_alpha(accent_c, 0.0))
+                p.setBrush(QBrush(star_grad))
                 p.drawPath(star)
                 p.restore()
             else:
                 # Soft glowing bokeh mote.
-                mote_r = r * 0.46
+                mote_r = r * 0.62
                 mote = QRadialGradient(QPointF(gx, gy), mote_r)
-                mote.setColorAt(0.0, _with_alpha(core_c, alpha * 0.85))
+                mote.setColorAt(0.0, _with_alpha(core_c, alpha * 0.55))
+                mote.setColorAt(0.55, _with_alpha(halo_c, alpha * 0.22))
                 mote.setColorAt(1.0, _with_alpha(halo_c, 0.0))
                 p.setBrush(QBrush(mote))
                 p.drawEllipse(QPointF(gx, gy), mote_r, mote_r)
+
+        p.restore()
+
+    def _paint_fireflies(
+        self, p: QPainter, accent: str, base_opacity: float, level: float,
+        t: float, ox: float, oy: float, sw: float, sh: float, strip_l: float,
+        fk: Optional[float] = None,
+    ) -> None:
+        """Warm drifting fireflies glowing lazily along the screen perimeter.
+        Finale: every firefly rises gently upward and dissolves."""
+        if strip_l <= 8.0 or sw <= 0.0 or sh <= 0.0 or level <= 0.001:
+            return
+        perim = 2.0 * (sw + sh)
+        accent_c = QColor(accent)
+        warm_c = _blend_qcolor(accent_c, QColor("#FFF2B8"), 0.58)
+        lift_y = -strip_l * 1.4 * (_smoothstep(fk / 0.85) ** 1.2) if fk is not None else 0.0
+        gain = min(0.95, 0.42 + 0.90 * base_opacity) * level
+        view = QRectF(ox - 24.0, oy - 24.0, self.width() + 48.0, self.height() + 48.0)
+
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(-ox, -oy)
+        p.setPen(Qt.PenStyle.NoPen)
+
+        for idx, (u0, depth_frac, size_norm, drift_spd, period, phase, sway_amp) in enumerate(_FIREFLY_SPECS):
+            fg = idx % 2 == 1   # parallax: foreground brighter/larger, background softer/slower
+            u = (u0 + t * drift_spd * (1.15 if fg else 0.72)) % 1.0
+            pulse = 0.5 + 0.5 * math.sin(2.0 * math.pi * (t / period + phase))
+            if fk is not None:
+                pulse = max(pulse, math.sin(math.pi * min(1.0, fk / 0.7)))
+            env = pulse ** 1.6
+            alpha = gain * env * (1.0 if fg else 0.52)
+            if alpha <= 0.02:
+                continue
+            r = max(3.5, min(11.0, strip_l * size_norm * (1.18 if fg else 0.78))) * (0.75 + 0.4 * env)
+            r_halo = r * 3.0
+            inward = strip_l * depth_frac + math.sin(t * 0.9 + phase * 12.0) * min(10.0, strip_l * 0.14) * sway_amp
+            inward = max(r, min(strip_l - r * 0.5, inward))
+            d = u * perim
+            if d < sw:
+                gx, gy = d, inward
+            elif d < sw + sh:
+                gx, gy = sw - inward, d - sw
+            elif d < 2.0 * sw + sh:
+                gx, gy = sw - (d - sw - sh), sh - inward
+            else:
+                gx, gy = inward, sh - (d - 2.0 * sw - sh)
+            gy += lift_y
+            bounds = QRectF(gx - r_halo, gy - r_halo, 2.0 * r_halo, 2.0 * r_halo)
+            if not bounds.intersects(view):
+                continue
+            rad = QRadialGradient(QPointF(gx, gy), r_halo)
+            rad.setColorAt(0.0, _with_alpha(warm_c, alpha * 0.92))
+            rad.setColorAt(0.32, _with_alpha(accent_c, alpha * 0.38))
+            rad.setColorAt(1.0, _with_alpha(accent_c, 0.0))
+            p.setBrush(QBrush(rad))
+            p.drawEllipse(QPointF(gx, gy), r_halo, r_halo)
+
+        p.restore()
+
+    def _paint_lanterns(
+        self, p: QPainter, accent: str, base_opacity: float, level: float,
+        t: float, ox: float, oy: float, sw: float, sh: float, strip_l: float,
+        fk: Optional[float] = None,
+    ) -> None:
+        """Large soft bokeh orbs floating gently upward along the edges.
+        Finale: orbs accelerate upward and glow warmly as they fade out."""
+        if strip_l <= 10.0 or sw <= 0.0 or sh <= 0.0 or level <= 0.001:
+            return
+        accent_c = QColor(accent)
+        core_c = _blend_qcolor(accent_c, QColor("#FFE8C2"), 0.50)
+        boost_t = 3.2 * fk * fk if fk is not None else 0.0
+        gain = min(0.85, 0.34 + 0.85 * base_opacity) * level
+        view = QRectF(ox - 40.0, oy - 40.0, self.width() + 80.0, self.height() + 80.0)
+
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(-ox, -oy)
+        p.setPen(Qt.PenStyle.NoPen)
+
+        for idx, (side, pos_u, depth_frac, r_norm, spd, phase, drift_amp) in enumerate(_LANTERN_SPECS):
+            fg = idx % 2 == 1   # parallax depth layer
+            life = ((t + boost_t) * spd * (1.18 if fg else 0.68) + phase) % 1.0
+            env = math.sin(math.pi * life) ** 1.15
+            alpha = gain * env * (1.0 if fg else 0.52)
+            if alpha <= 0.015:
+                continue
+            r = max(14.0, min(58.0, strip_l * r_norm * (1.15 if fg else 0.76)))
+            sway = math.sin(life * 2.0 * math.pi + phase * 6.0) * drift_amp
+            if side == 0:
+                gx = strip_l * depth_frac + sway
+                gy = sh * (1.0 - life)
+            elif side == 1:
+                gx = sw - strip_l * depth_frac + sway
+                gy = sh * (1.0 - life)
+            else:
+                gx = pos_u * sw + sway
+                gy = sh - strip_l * (0.20 + 0.65 * life)
+            bounds = QRectF(gx - r, gy - r, 2.0 * r, 2.0 * r)
+            if not bounds.intersects(view):
+                continue
+            rad = QRadialGradient(QPointF(gx, gy), r)
+            rad.setColorAt(0.0, _with_alpha(core_c, alpha * 0.42))
+            rad.setColorAt(0.55, _with_alpha(accent_c, alpha * 0.24))
+            rad.setColorAt(1.0, _with_alpha(accent_c, 0.0))
+            p.setBrush(QBrush(rad))
+            p.drawEllipse(QPointF(gx, gy), r, r)
+
+        p.restore()
+
+    def _paint_mist(
+        self, p: QPainter, accent: str, base_opacity: float, level: float,
+        t: float, ox: float, oy: float, sw: float, sh: float, strip_l: float,
+        fk: Optional[float] = None,
+    ) -> None:
+        """Delicate vertical rain/mist streaks drifting slowly down the side edges.
+        Finale: clearing sky — streaks fade while a soft warm beam opens from the top."""
+        if strip_l <= 8.0 or sw <= 0.0 or sh <= 0.0 or level <= 0.001:
+            return
+        accent_c = QColor(accent)
+        drop_c = _blend_qcolor(accent_c, QColor("#EBF4FF"), 0.55)
+        fade_rain = 1.0 - _smoothstep(fk / 0.55) if fk is not None else 1.0
+        gain = min(0.85, 0.36 + 0.85 * base_opacity) * level * fade_rain
+        view = QRectF(ox - 12.0, oy - 12.0, self.width() + 24.0, self.height() + 24.0)
+
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(-ox, -oy)
+        if gain > 0.01:
+            for idx, (side, depth_frac, len_frac, spd, phase, width_px) in enumerate(_MIST_SPECS):
+                fg = idx % 2 == 1   # parallax: closer streaks slightly faster & brighter
+                local = (t * spd * (1.2 if fg else 0.7) + phase) % 1.0
+                length = sh * len_frac * (1.15 if fg else 0.80)
+                y1 = local * (sh + length) - length
+                y2 = y1 + length
+                x = strip_l * depth_frac if side == 0 else sw - strip_l * depth_frac
+                if not view.intersects(QRectF(x - 4.0, y1, 8.0, length)):
+                    continue
+                grad = QLinearGradient(x, y1, x, y2)
+                grad.setColorAt(0.0, _with_alpha(drop_c, 0.0))
+                grad.setColorAt(0.65, _with_alpha(drop_c, gain * (0.46 if fg else 0.24)))
+                grad.setColorAt(1.0, _with_alpha(drop_c, 0.0))
+                pen = QPen(QBrush(grad), width_px * (1.15 if fg else 0.8))
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(pen)
+                p.drawLine(QPointF(x, y1), QPointF(x, y2))
+
+        if fk is not None:
+            # Soft warm sky clearing along the top edge.
+            clear = math.sin(math.pi * min(1.0, fk / 0.85))
+            sky = QLinearGradient(0.0, 0.0, 0.0, min(sh * 0.45, strip_l * 2.2))
+            sky.setColorAt(0.0, _with_alpha(QColor("#FFE4B8"), 0.36 * clear * level))
+            sky.setColorAt(1.0, _with_alpha(QColor("#FFE4B8"), 0.0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.fillRect(QRectF(0.0, 0.0, sw, min(sh * 0.45, strip_l * 2.2)), QBrush(sky))
 
         p.restore()
 

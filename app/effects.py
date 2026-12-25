@@ -13,7 +13,7 @@ from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 from .audio import ChimePlayer, sound_choices
 from .config import (
     EDGE_STYLES, EFFECTS, Config, base_color, base_corner, color_choices, corner_choices,
-    effect_choices, effect_mode, hud_layers, sound_list,
+    effect_choices, effect_mode, effect_option, hud_layers, sound_list,
 )
 from .overlays import OverlayManager, PostponeToast, WarningOverlay
 from .paths import CACHE_DIR
@@ -150,6 +150,17 @@ class EffectController(QObject):
     def test_active(self) -> bool:
         return self._active and self._test
 
+    def _warning_color_for(self, pick: dict, cfg: Config) -> str:
+        """Match the pre-break corner brackets to the real visual tone of the next effect."""
+        eff = pick.get("effect")
+        if eff == "vignette":
+            return "#5A606B"
+        if eff == "candle":
+            return "#FFAA3B"
+        if eff == "fire" and not bool(effect_option(cfg, "fire", "use_accent", False)):
+            return "#FF7A28"
+        return pick["color"]
+
     def set_warning(self, on: bool) -> None:
         """Pre-break corners. Pre-picks the upcoming break rotation so the warning
         brackets share the exact accent color of the break that follows."""
@@ -157,9 +168,10 @@ class EffectController(QObject):
             if self._warning_preview_timer.isActive():
                 self._warning_preview_timer.stop()
                 self._set_preview_config(None)
+            cfg = self._config()
             if self._pending_rotation is None:
-                self._pending_rotation = self._compute_rotation(self._config())
-            self._warning.set_color(self._pending_rotation["color"])
+                self._pending_rotation = self._compute_rotation(cfg)
+            self._warning.set_color(self._warning_color_for(self._pending_rotation, cfg))
             self._warning.show()
         elif not self._warning_preview_timer.isActive():
             self._pending_rotation = None
@@ -325,7 +337,7 @@ class EffectController(QObject):
         else:
             if self._pending_rotation is not None:
                 self._pending_rotation = self._compute_rotation(cfg)
-                self._warning.set_color(self._pending_rotation["color"])
+                self._warning.set_color(self._warning_color_for(self._pending_rotation, cfg))
             self._warning.refresh()
         if not cfg.visuals_enabled or not cfg.micro_enabled:
             self._micro.hide()

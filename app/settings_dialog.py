@@ -27,8 +27,9 @@ from PyQt6.QtWidgets import (
 from . import __version__
 from .audio import MAX_VOLUME, sound_choices
 from .config import (
-    AMBIENT_STYLES, CALM_SOUND_IDS, DEFAULT_COLORS, EFFECT_GROUPS, HUD_CORNERS, MAX_EDGE_DEPTH,
-    ROTATION_PERIODS, WARNING_PRESETS, Config, all_colors, join_csv, parse_csv,
+    AMBIENT_STYLES, CALM_SOUND_IDS, DEFAULT_COLORS, EFFECT_GROUPS, EFFECT_OPTIONS_SCHEMA,
+    HUD_CORNERS, MAX_EDGE_DEPTH, ROTATION_PERIODS, WARNING_PRESETS, Config, all_colors,
+    join_csv, parse_csv, validate_effect_options,
 )
 from .i18n import LANGUAGE_NAMES, LANGUAGES, corner_label, effect_label, tr
 from .icons import start_icon
@@ -36,7 +37,7 @@ from .keys import (
     MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MODIFIER_VKS, VK_BACKSPACE, VK_DELETE, VK_ESCAPE,
     VK_NAMES, HotkeyError, format_hotkey, normalize_hotkey, parse_hotkey, validate,
 )
-from .paths import USER_SOUNDS_DIR
+from .paths import LOG_PATH, USER_SOUNDS_DIR
 from .theme import ACCENT, ACCENT_HOVER, settings_qss
 
 WORK_PRESETS = (20, 25, 30, 45, 50, 60, 75, 90, 120)
@@ -348,6 +349,126 @@ def _play_button(tooltip: str, enabled: bool = True) -> QPushButton:
     return btn
 
 
+def _style_edit_button(btn: QPushButton, customized: bool) -> None:
+    """Flat, borderless edit icon: subtle grey by default, warm amber when customized."""
+    if customized:
+        btn.setStyleSheet(
+            f"QPushButton#editBtn {{ background:transparent; border:none; color:{ACCENT}; "
+            f"font-size:12px; font-weight:700; padding:0px; border-radius:4px; }}"
+            f"QPushButton#editBtn:hover {{ background:rgba(255, 179, 71, 0.16); color:{ACCENT_HOVER}; }}"
+        )
+        btn.setToolTip(tr("eopt.tip_custom"))
+    else:
+        btn.setStyleSheet(
+            "QPushButton#editBtn { background:transparent; border:none; color:#7E8591; "
+            "font-size:11px; padding:0px; border-radius:4px; }"
+            "QPushButton#editBtn:hover { background:rgba(255, 255, 255, 0.06); color:#E8EAED; }"
+        )
+        btn.setToolTip(tr("eopt.tip"))
+
+
+def _edit_button(customized: bool = False) -> QPushButton:
+    btn = QPushButton("✎", objectName="editBtn")
+    btn.setFixedSize(20, 22)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    _style_edit_button(btn, customized)
+    return btn
+
+
+class EffectOptionsDialog(QDialog):
+    """Compact popup built dynamically from EFFECT_OPTIONS_SCHEMA."""
+
+    def __init__(
+        self,
+        effect_id: str,
+        current_opts: dict,
+        on_preview: Optional[Callable[[str, dict], None]] = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._effect_id = effect_id
+        self._schema = EFFECT_OPTIONS_SCHEMA.get(effect_id, ())
+        self._on_preview = on_preview
+        self._controls: dict[str, tuple[dict, QWidget]] = {}
+        self.setWindowTitle(tr("eopt.title", name=effect_label(effect_id)))
+        self.setMinimumWidth(340)
+        self.setStyleSheet(settings_qss())
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(12)
+
+        card = QFrame(objectName="card")
+        form = QFormLayout(card)
+        form.setContentsMargins(16, 14, 16, 14)
+        form.setSpacing(10)
+        for spec in self._schema:
+            key = spec["key"]
+            val = current_opts.get(key, spec["default"])
+            if spec["type"] == "float":
+                w = QDoubleSpinBox()
+                w.setRange(spec["min"], spec["max"])
+                w.setSingleStep(spec["step"])
+                w.setDecimals(1)
+                if key == "speed":
+                    w.setSuffix("×")
+                w.setValue(float(val))
+            elif spec["type"] == "choice":
+                w = QComboBox()
+                for ch in spec["choices"]:
+                    w.addItem(tr(f"eopt.dir.{ch}"), ch)
+                idx = w.findData(val)
+                w.setCurrentIndex(max(0, idx))
+            elif spec["type"] == "bool":
+                w = ToggleSwitch(small=True)
+                w.setChecked(bool(val))
+            else:
+                continue
+            self._controls[key] = (spec, w)
+            form.addRow(QLabel(tr(spec["label"])), w)
+        root.addWidget(card)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        reset_btn = QPushButton(tr("eopt.reset"), objectName="flat")
+        reset_btn.clicked.connect(self._reset_defaults)
+        btns.addWidget(reset_btn)
+        if self._on_preview is not None:
+            prev_btn = QPushButton(tr("eopt.preview"))
+            prev_btn.clicked.connect(lambda: self._on_preview(self._effect_id, self.result_options()))
+            btns.addWidget(prev_btn)
+        btns.addStretch(1)
+        cancel_btn = QPushButton(tr("settings.btn.cancel"))
+        cancel_btn.clicked.connect(self.reject)
+        ok_btn = QPushButton(tr("eopt.ok"), objectName="primary")
+        ok_btn.setDefault(True)
+        ok_btn.clicked.connect(self.accept)
+        btns.addWidget(cancel_btn)
+        btns.addWidget(ok_btn)
+        root.addLayout(btns)
+
+    def _reset_defaults(self) -> None:
+        for _key, (spec, w) in self._controls.items():
+            d = spec["default"]
+            if spec["type"] == "float" and isinstance(w, QDoubleSpinBox):
+                w.setValue(float(d))
+            elif spec["type"] == "choice" and isinstance(w, QComboBox):
+                w.setCurrentIndex(max(0, w.findData(d)))
+            elif spec["type"] == "bool" and isinstance(w, ToggleSwitch):
+                w.setChecked(bool(d))
+
+    def result_options(self) -> dict:
+        raw: dict = {}
+        for key, (spec, w) in self._controls.items():
+            if spec["type"] == "float" and isinstance(w, QDoubleSpinBox):
+                raw[key] = round(float(w.value()), 2)
+            elif spec["type"] == "choice" and isinstance(w, QComboBox):
+                raw[key] = w.currentData()
+            elif spec["type"] == "bool" and isinstance(w, ToggleSwitch):
+                raw[key] = w.isChecked()
+        return validate_effect_options({self._effect_id: raw}).get(self._effect_id, {})
+
+
 def _badge() -> QLabel:
     lbl = QLabel("")
     lbl.setStyleSheet(f"color:{ACCENT}; font-size:12px; font-weight:600;")
@@ -642,13 +763,18 @@ class SettingsDialog(QDialog):
         self.effect_rotate.toggled.connect(self._update_visibility)
         self.effect_fixed = self._effect_combo()
         self.effect_fixed.currentIndexChanged.connect(self._update_visibility)
+        self._effect_options: dict[str, dict] = {}
+        self._effect_edit_btns: dict[str, QPushButton] = {}
         fixed_play = _play_button(tr("rot.preview_effect"), enabled=self._preview_effect_fn is not None)
         fixed_play.clicked.connect(lambda: self._preview_effect(self.effect_fixed.currentData()))
+        self._fixed_edit_btn = _edit_button(False)
+        self._fixed_edit_btn.clicked.connect(lambda: self._open_effect_options(self.effect_fixed.currentData()))
         effect_fixed_row = QWidget()
         efl = QHBoxLayout(effect_fixed_row)
         efl.setContentsMargins(0, 0, 0, 0)
-        efl.setSpacing(8)
+        efl.setSpacing(6)
         efl.addWidget(self.effect_fixed, 1)
+        efl.addWidget(self._fixed_edit_btn)
         efl.addWidget(fixed_play)
 
         self._effect_boxes: dict[str, QCheckBox] = {}
@@ -668,8 +794,13 @@ class SettingsDialog(QDialog):
                 cell = QWidget()
                 cl = QHBoxLayout(cell)
                 cl.setContentsMargins(0, 0, 0, 0)
-                cl.setSpacing(6)
+                cl.setSpacing(4)
                 cl.addWidget(cb, 1)
+                if eid in EFFECT_OPTIONS_SCHEMA:
+                    eb = _edit_button(False)
+                    eb.clicked.connect(lambda _=False, e=eid: self._open_effect_options(e))
+                    self._effect_edit_btns[eid] = eb
+                    cl.addWidget(eb)
                 if self._preview_effect_fn is not None:
                     play = _play_button(tr("rot.preview_effect"))
                     play.clicked.connect(lambda _=False, e=eid: self._preview_effect(e))
@@ -683,13 +814,23 @@ class SettingsDialog(QDialog):
             elv.addWidget(sec)
         effect_tools = QWidget()
         etl = QHBoxLayout(effect_tools)
-        etl.setContentsMargins(0, 0, 0, 0)
-        etl.setSpacing(8)
-        for key, fn in (("rot.btn_all", lambda: self._check_all(self._effect_boxes, True)),
-                        ("rot.btn_none", lambda: self._check_all(self._effect_boxes, False)),
-                        ("rot.expand_all", lambda: self._expand_sections(True)),
-                        ("rot.collapse_all", lambda: self._expand_sections(False))):
-            b = QPushButton(tr(key))
+        etl.setContentsMargins(0, 2, 0, 2)
+        etl.setSpacing(6)
+        for icon_txt, key, fn in (
+            ("✓  ", "rot.btn_all", lambda: self._check_all(self._effect_boxes, True)),
+            ("○  ", "rot.btn_none", lambda: self._check_all(self._effect_boxes, False)),
+        ):
+            b = QPushButton(icon_txt + tr(key))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(fn)
+            etl.addWidget(b)
+        etl.addStretch(1)
+        for icon_txt, key, fn in (
+            ("▾ ", "rot.expand_all", lambda: self._expand_sections(True)),
+            ("▴ ", "rot.collapse_all", lambda: self._expand_sections(False)),
+        ):
+            b = QPushButton(icon_txt + tr(key), objectName="flat")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(fn)
             etl.addWidget(b)
         etl.addStretch(1)
@@ -908,6 +1049,15 @@ class SettingsDialog(QDialog):
         privacy = _Card(tr("card.privacy"))
         privacy.row(None, _switch_row(tr("sys.capture"), self.exclude_capture))
         privacy.row(None, _hint(tr("sys.capture_hint")))
+        open_logs_btn = QPushButton(tr("sys.open_logs"))
+        open_logs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_logs_btn.clicked.connect(self._open_logs_folder)
+        logs_row = QWidget()
+        ll = QHBoxLayout(logs_row)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.addWidget(open_logs_btn, 0)
+        ll.addStretch(1)
+        privacy.row(tr("sys.logs"), logs_row)
 
         self.check_updates = ToggleSwitch(small=True)
         self._upd_check_btn = QPushButton(tr("upd.check_now"))
@@ -1146,6 +1296,7 @@ class SettingsDialog(QDialog):
         return tr("pool.alternating", n=len(labels))
 
     def _update_visibility(self, *_args) -> None:
+        self._refresh_effect_edit_buttons()
         if self._loading:
             return
         audio = not self.visuals_toggle.isChecked()
@@ -1324,6 +1475,7 @@ class SettingsDialog(QDialog):
             effect_rotate=self.effect_rotate.isChecked(),
             effect_fixed=self.effect_fixed.currentData() or prev.effect_fixed,
             effect_skip=join_csv(self._unpicked(self._effect_boxes)),
+            effect_options=validate_effect_options(self._effect_options),
             color_rotate=self.color_rotate.isChecked(),
             color_fixed=(self.color_fixed.currentData() or prev.color_fixed).upper(),
             color_skip=join_csv(self._unpicked(self._color_boxes)),
@@ -1365,6 +1517,48 @@ class SettingsDialog(QDialog):
             effect_screens=self.effect_screens.currentData(),
             exclude_from_capture=self.exclude_capture.isChecked(),
         ).validated()
+
+    def _refresh_effect_edit_buttons(self) -> None:
+        if not hasattr(self, "_effect_edit_btns"):
+            return
+        for eid, btn in self._effect_edit_btns.items():
+            _style_edit_button(btn, bool(self._effect_options.get(eid)))
+        if hasattr(self, "_fixed_edit_btn"):
+            cur = self.effect_fixed.currentData()
+            has_opts = cur in EFFECT_OPTIONS_SCHEMA
+            self._fixed_edit_btn.setVisible(has_opts)
+            if has_opts:
+                _style_edit_button(self._fixed_edit_btn, bool(self._effect_options.get(cur)))
+
+    def _open_effect_options(self, effect_id: Optional[str]) -> None:
+        if not effect_id or effect_id not in EFFECT_OPTIONS_SCHEMA:
+            return
+        cur = dict(self._effect_options.get(effect_id, {}))
+
+        def preview_with(eid: str, draft_opts: dict) -> None:
+            if self._preview_effect_fn is None:
+                return
+            merged = dict(self._effect_options)
+            if draft_opts:
+                merged[eid] = draft_opts
+            else:
+                merged.pop(eid, None)
+            draft_cfg = replace(self._draft_config(), effect_options=validate_effect_options(merged))
+            self._preview_effect_fn(eid, self._preview_color(), draft_cfg)
+
+        dlg = EffectOptionsDialog(
+            effect_id,
+            cur,
+            on_preview=preview_with if self._preview_effect_fn is not None else None,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            opts = dlg.result_options()
+            if opts:
+                self._effect_options[effect_id] = opts
+            else:
+                self._effect_options.pop(effect_id, None)
+            self._refresh_effect_edit_buttons()
 
     def _preview_effect(self, effect: Optional[str]) -> None:
         if self._preview_effect_fn is None or not effect:
@@ -1408,6 +1602,10 @@ class SettingsDialog(QDialog):
             items.append((tr("scr.n", n=i, w=round(g.width() * dpr), h=round(g.height() * dpr)), scr.name()))
         return items
 
+    def _open_logs_folder(self) -> None:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOG_PATH.parent)))
+
     def _open_sounds_folder(self) -> None:
         USER_SOUNDS_DIR.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(USER_SOUNDS_DIR)))
@@ -1449,6 +1647,8 @@ class SettingsDialog(QDialog):
             self.visuals_toggle.setChecked(c.visuals_enabled)
             self.effect_rotate.setChecked(c.effect_rotate)
             self._set_combo(self.effect_fixed, c.effect_fixed)
+            self._effect_options = {k: dict(v) for k, v in c.effect_options.items()}
+            self._refresh_effect_edit_buttons()
             skipped = set(parse_csv(c.effect_skip))
             for eid, cb in self._effect_boxes.items():
                 cb.setChecked(eid not in skipped)

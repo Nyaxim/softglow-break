@@ -336,6 +336,7 @@ class SoftglowBreakApp(QObject):
         )
         dlg.finished.connect(self._on_first_run_finished)
         self._first_run = dlg
+        dlg.center_on_cursor_screen()
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()

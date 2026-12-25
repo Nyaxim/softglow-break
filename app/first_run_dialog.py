@@ -4,14 +4,14 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Callable, Optional
 
-from PyQt6.QtCore import QPoint, Qt
-from PyQt6.QtGui import QCloseEvent, QKeyEvent, QMouseEvent, QPixmap
+from PyQt6.QtCore import QEvent, QObject, Qt, QTimer
+from PyQt6.QtGui import QCloseEvent, QCursor, QGuiApplication, QKeyEvent, QMouseEvent, QPixmap
 from PyQt6.QtWidgets import (
     QComboBox, QDialog, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QPushButton,
     QVBoxLayout, QWidget,
 )
 
-from . import i18n
+from . import i18n, win32
 from .config import DEFAULT_EFFECT, EFFECT_GROUPS, EFFECTS, Config, base_color
 from .i18n import effect_label, tr
 from .paths import ASSETS_DIR
@@ -19,6 +19,16 @@ from .settings_dialog import ToggleSwitch, _play_button
 from .theme import AURORA_GRAD_QSS, BG_GRAD_QSS, BORDER, settings_qss
 
 _ROTATE_OPTION = "__rotate__"
+
+
+class _NoWheelFilter(QObject):
+    """Ignore mouse-wheel changes on closed combo boxes and spin boxes."""
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Wheel:
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
 
 
 def _make_card() -> tuple[QFrame, QLabel, QVBoxLayout]:
@@ -65,7 +75,7 @@ class FirstRunDialog(QDialog):
         self._open_more = False
         self._updating_lang = False
         self._completed = False
-        self._drag_offset: Optional[QPoint] = None
+        self._screen_hooked = False
 
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -204,6 +214,9 @@ class FirstRunDialog(QDialog):
         root.addLayout(btns)
 
         self._on_effect_changed()
+        self._no_wheel = _NoWheelFilter(self)
+        for widget in (self._lang, self._work, self._break, self._effect):
+            widget.installEventFilter(self._no_wheel)
         self._retranslate()
         self.adjustSize()
 
@@ -242,6 +255,8 @@ class FirstRunDialog(QDialog):
             self._updating_lang = True
             i18n.set_language(code)
             self._retranslate()
+            if self.isVisible():
+                self._refit_to_screen()
             self._updating_lang = False
 
     def _on_effect_changed(self) -> None:
@@ -280,23 +295,67 @@ class FirstRunDialog(QDialog):
             return
         super().closeEvent(event)
 
+    def _attach_screen_watcher(self) -> None:
+        if self._screen_hooked:
+            return
+        self.winId()
+        wh = self.windowHandle()
+        if wh is not None:
+            wh.screenChanged.connect(lambda _s: QTimer.singleShot(0, self._refit_to_screen))
+            self._screen_hooked = True
+
+    def _target_logical_size(self) -> tuple[int, int]:
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
+        hint = self.sizeHint()
+        w = max(self.minimumWidth(), hint.width())
+        h = lay.heightForWidth(w) if (lay is not None and lay.hasHeightForWidth()) else hint.height()
+        if h <= 0:
+            h = hint.height()
+        return w, max(h, self.minimumHeight())
+
+    def _refit_to_screen(self) -> None:
+        """Keep the exact logical size across mixed-DPI monitors.
+
+        On Windows under Per-Monitor DPI v2, Qt 6 can leave a frameless translucent
+        window at the previous monitor's physical size during WM_DPICHANGED, which
+        compounds on every drag between monitors. Applying the target physical size
+        directly via SetWindowPos keeps both logical and physical sizes exact.
+        """
+        w, h = self._target_logical_size()
+        dpr = self.devicePixelRatioF() or 1.0
+        hwnd = int(self.winId())
+        win32.resize_window_phys(hwnd, round(w * dpr), round(h * dpr))
+
+    def center_on_cursor_screen(self) -> None:
+        """Place the dialog centered on the screen that currently holds the cursor."""
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        self._attach_screen_watcher()
+        wh = self.windowHandle()
+        if wh is not None and wh.screen() is not screen:
+            wh.setScreen(screen)
+        w, h = self._target_logical_size()
+        self.resize(w, h)
+        avail = screen.availableGeometry()
+        x = avail.x() + max(0, (avail.width() - w) // 2)
+        y = avail.y() + max(0, (avail.height() - h) // 2)
+        self.move(x, y)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        self._attach_screen_watcher()
+        super().showEvent(event)
+        QTimer.singleShot(0, self._refit_to_screen)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            event.accept()
-            return
+            wh = self.windowHandle()
+            if wh is not None and wh.startSystemMove():
+                event.accept()
+                return
         super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        self._drag_offset = None
-        super().mouseReleaseEvent(event)
 
     def _on_more(self) -> None:
         self._open_more = True

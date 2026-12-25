@@ -32,11 +32,11 @@ AMBIENT_STYLES = ("steady", "blink_stay", "once")
 # has the same chance in the rotation.
 EFFECT_GROUPS = (
     ("calm", ("steady", "blink_stay", "once", "vignette")),
-    ("timer", ("perimeter", "warmup", "hourglass", "sunset")),
-    ("motion", ("runner", "wave", "pendulum", "corners", "spinner", "eye_path")),
-    ("rhythm", ("heartbeat", "breathing")),
-    ("atmosphere", ("aurora", "sparkles", "speed_lines", "ripple")),
-    ("art", ("frost", "fire", "roots")),
+    ("timer", ("perimeter", "enso", "warmup", "hourglass", "sunset", "candle")),
+    ("motion", ("runner", "wave", "pendulum", "corners", "spinner", "speed_lines", "twins", "eye_path")),
+    ("rhythm", ("breathing", "tide", "heartbeat")),
+    ("atmosphere", ("aurora", "prism", "sparkles", "fireflies", "lanterns", "ripple")),
+    ("art", ("frost", "fire", "roots", "mist")),
     ("fullscreen", ("warm_dim",)),
 )
 EFFECTS = tuple(e for _group, ids in EFFECT_GROUPS for e in ids)
@@ -44,8 +44,9 @@ EDGE_STYLES = tuple(e for e in EFFECTS if e != "warm_dim")
 # How noticeable each effect is. Not used yet; reserved for a future "escalation"
 # feature that picks stronger effects after skipped breaks.
 EFFECT_INTENSITY = {
-    **{e: "soft" for e in ("steady", "once", "vignette", "breathing", "eye_path", "sunset")},
-    **{e: "medium" for e in ("blink_stay", "perimeter", "hourglass", "runner", "wave", "pendulum",
+    **{e: "soft" for e in ("steady", "once", "vignette", "prism", "breathing", "tide",
+                           "eye_path", "sunset", "candle", "fireflies", "lanterns", "mist")},
+    **{e: "medium" for e in ("blink_stay", "perimeter", "enso", "hourglass", "runner", "twins", "wave", "pendulum",
                              "corners", "spinner", "aurora", "sparkles", "speed_lines", "ripple",
                              "frost", "roots")},
     **{e: "strong" for e in ("warmup", "heartbeat", "fire", "warm_dim")},
@@ -65,6 +66,86 @@ WARNING_PRESETS = (0, 15, 30, 60, 120)        # seconds; 0 = off
 MICRO_STYLES = ("blink", "steady")
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+_SPEED_OPT = {"key": "speed", "type": "float", "default": 1.0, "min": 0.5, "max": 2.0, "step": 0.1, "label": "eopt.speed"}
+_DIR_CW_OPT = {"key": "direction", "type": "choice", "default": "cw", "choices": ("cw", "ccw"), "label": "eopt.direction"}
+_DIR_VERT_OPT = {"key": "direction", "type": "choice", "default": "down", "choices": ("down", "up"), "label": "eopt.direction"}
+_USE_ACCENT_OPT = {"key": "use_accent", "type": "bool", "default": False, "label": "eopt.use_accent"}
+_EYE_DWELL_OPT = {"key": "dwell_s", "type": "float", "default": 1.4, "min": 0.5, "max": 4.0, "step": 0.1, "label": "eopt.dwell_s"}
+
+# Declarative per-effect customization schema (single source of truth for validation,
+# rendering and the compact EffectOptionsDialog popup).
+EFFECT_OPTIONS_SCHEMA: dict[str, tuple[dict[str, Any], ...]] = {
+    "perimeter": (_DIR_CW_OPT,),
+    "enso": (_DIR_CW_OPT,),
+    "runner": (_SPEED_OPT, _DIR_CW_OPT),
+    "twins": (_SPEED_OPT,),
+    "candle": (_SPEED_OPT,),
+    "spinner": (_SPEED_OPT, _DIR_CW_OPT),
+    "wave": (_SPEED_OPT, _DIR_VERT_OPT),
+    "pendulum": (_SPEED_OPT,),
+    "corners": (_SPEED_OPT,),
+    "eye_path": (_SPEED_OPT, _DIR_CW_OPT, _EYE_DWELL_OPT),
+    "breathing": (_SPEED_OPT,),
+    "tide": (_SPEED_OPT,),
+    "heartbeat": (_SPEED_OPT,),
+    "aurora": (_SPEED_OPT,),
+    "prism": (_SPEED_OPT,),
+    "sparkles": (_SPEED_OPT,),
+    "fireflies": (_SPEED_OPT,),
+    "lanterns": (_SPEED_OPT,),
+    "speed_lines": (_SPEED_OPT,),
+    "ripple": (_SPEED_OPT,),
+    "fire": (_SPEED_OPT, _USE_ACCENT_OPT),
+    "mist": (_SPEED_OPT,),
+}
+
+
+def validate_effect_options(raw: Any) -> dict[str, dict[str, Any]]:
+    """Validate `effect_options` against EFFECT_OPTIONS_SCHEMA, dropping defaults."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for eid, opts in raw.items():
+        schema = EFFECT_OPTIONS_SCHEMA.get(eid)
+        if not schema or not isinstance(opts, dict):
+            continue
+        cleaned: dict[str, Any] = {}
+        for spec in schema:
+            k = spec["key"]
+            if k not in opts:
+                continue
+            val = opts[k]
+            default = spec["default"]
+            if spec["type"] == "float":
+                try:
+                    num = round(_clamp(float(val), spec["min"], spec["max"]), 2)
+                except (TypeError, ValueError):
+                    continue
+                if abs(num - float(default)) > 1e-6:
+                    cleaned[k] = num
+            elif spec["type"] == "choice":
+                if val in spec["choices"] and val != default:
+                    cleaned[k] = val
+            elif spec["type"] == "bool":
+                b = bool(val)
+                if b != bool(default):
+                    cleaned[k] = b
+        if cleaned:
+            out[eid] = cleaned
+    return out
+
+
+def effect_option(cfg: "Config", effect_id: str, key: str, default: Any = None) -> Any:
+    """Return the configured option for `effect_id`, falling back to its schema default."""
+    opts = cfg.effect_options.get(effect_id)
+    if isinstance(opts, dict) and key in opts:
+        return opts[key]
+    for spec in EFFECT_OPTIONS_SCHEMA.get(effect_id, ()):
+        if spec["key"] == key:
+            return spec["default"]
+    return default
 
 
 def parse_csv(text: str) -> list[str]:
@@ -91,7 +172,7 @@ class Config:
 
     # Timer
     work_minutes: float = 60.0
-    break_minutes: float = 2.0
+    break_minutes: float = 5.0
     # 10 min: a glance at the phone or a short chat must not reset the cycle.
     idle_reset_minutes: float = 10.0
     # Quiet corners before a break (seconds, 0 = off). They stay on for the whole
@@ -135,6 +216,7 @@ class Config:
     effect_rotate: bool = True
     effect_fixed: str = DEFAULT_EFFECT
     effect_skip: str = ""
+    effect_options: dict[str, dict[str, Any]] = field(default_factory=dict)
     color_rotate: bool = True
     color_fixed: str = "#FFB347"
     color_skip: str = ""
@@ -144,10 +226,10 @@ class Config:
     corner_skip: str = ""
     rotation_period: str = "break"        # "break" | "session" | "day" | "week"
 
-    overlay_opacity: float = 0.25
+    overlay_opacity: float = 0.35
     # Depth of the edge glow in % of the shorter screen side. Deeper glow = more
     # pixels = more memory and repaint work while shown.
-    edge_depth: int = 10
+    edge_depth: int = 15
     bar_opacity: float = 0.85
     top_bar_height: int = 5
     dim_color: str = "#1A0F00"
@@ -260,6 +342,7 @@ class Config:
             idle_reset_minutes=_clamp(self.idle_reset_minutes, 1, 240),
             effect_fixed=effect_fixed,
             effect_skip=join_csv(effect_skip),
+            effect_options=validate_effect_options(self.effect_options),
             color_fixed=color_fixed,
             color_skip=join_csv(color_skip),
             colors_custom=join_csv(custom_colors),
@@ -436,6 +519,10 @@ def _coerce(value: Any, target: type) -> Any:
         return f
     if target is str:
         return str(value)
+    if target is dict:
+        if not isinstance(value, dict):
+            raise ValueError(f"expected dict, got {type(value).__name__}")
+        return dict(value)
     raise TypeError(target)
 
 

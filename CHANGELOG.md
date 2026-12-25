@@ -4,6 +4,59 @@ All notable changes to Softglow Break are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.2] - 2026-12-25
+
+### Added
+- **Eight new break effects** (32 total): **Prism**, **Zen circle (enso)**,
+  **Gentle tide**, **Fireflies**, **Floating lanterns (bokeh)**, **Morning mist
+  & rain**, **Candle** (burns down with soft vertical pillars and curling smoke
+  at the end) and **Twin bouncing beams**.
+- **Per-effect customization:** a compact borderless edit button (✎) opens a
+  popup for effect options (`speed`, `direction`, `dwell_s` for Eye path, and
+  theme accent color for Fire). Customized effects are highlighted in amber.
+  Saved in `config.json` as `effect_options` (backwards-compatible).
+- **Open logs folder** button in *Settings → General*.
+- `build.bat` now supports **Inno Setup 7** (with fallback to Inno Setup 6).
+
+### Changed
+- **New defaults** for fresh installs (existing configs keep their values):
+  default break length `5 min`, glow brightness `35%`, edge depth `15%`.
+- **Visual & finale upgrades:**
+  - **Roots:** split into separate halo and core layers to remove dark seam
+    artifacts, made more translucent, and enriched with more side branches.
+  - **Frost:** richer ice opacity and a stronger shattering-glass finale with
+    flashing fractures along real frost crystals.
+  - **Fire:** taller flare during the finale plus a subtle warm rim glow.
+  - **Sparkles:** softer feathered halos and gradient-filled starlight points.
+  - **Perimeter & Enso:** anchored tightly to the top-left corner with a soft
+    rounded start and feathered moving front.
+  - **Vignette:** finale now uses a matching dark-neutral tone instead of a
+    random accent color.
+  - **Eye path, Wave, Ripple, Speed lines, Steady:** calmer or custom finale
+    choreographies instead of abrupt speed-ups.
+  - **Multi-layer depth:** added subtle parallax layers to Aurora, Prism,
+    Fireflies, Lanterns and Mist, vertical sky temperature depth to Sunset and
+    Warm-up, comet-head glints on Runner and Twins, and a soft crest sheen on Tide.
+- **Pre-break corner brackets** match the real tone of Fire, Candle and Vignette.
+- **Effect list & groups:** Prism moved next to Aurora, Speed lines moved to
+  Motion, Rhythm ordered soft → strong; select/fold toolbar buttons are now
+  visually separated with icons.
+- **Settings wording** clarified for active hours/days, hover buttons on the
+  break panel, strict video check heuristic, idle reset, rotation schedule and
+  custom sound loudness.
+
+### Fixed
+- **First-run dialog DPI bug:** dragging the frameless welcome window between
+  monitors with different DPI scaling no longer causes it to grow continuously;
+  replaced manual dragging with native `startSystemMove()` and physical-size
+  refitting on `screenChanged`.
+- **First-run dialog placement:** now opens centered on the screen with the
+  mouse cursor.
+- **First-run dialog wheel guard:** mouse-wheel scrolling no longer changes
+  closed combo boxes or spin boxes.
+- **Config persistence:** `_coerce` now properly preserves `dict` fields
+  (`effect_options`) across restarts.
+
 ## [0.9.1] - 2026-12-24
 
 ### Important

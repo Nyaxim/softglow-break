@@ -38,6 +38,7 @@ OVERLAY_EX_STYLES = (
 
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_NOOWNERZORDER = 0x0200
@@ -268,6 +269,11 @@ def raise_topmost(hwnd: int) -> None:
 def place_window(hwnd: int, x: int, y: int, w: int, h: int) -> None:
     """Position in *physical* pixels (pixel-perfect under PMv2), topmost, no activation."""
     _SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+
+
+def resize_window_phys(hwnd: int, w: int, h: int) -> None:
+    """Resize a window in *physical* pixels without moving it or changing z-order."""
+    _SetWindowPos(hwnd, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
 
 
 def set_capture_exclusion(hwnd: int, exclude: bool) -> bool:

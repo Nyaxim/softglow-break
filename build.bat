@@ -2,7 +2,7 @@
 rem ===========================================================================
 rem  Softglow Break - build script
 rem  1) creates an isolated build venv   2) builds dist\SoftglowBreak\ (PyInstaller)
-rem  3) if Inno Setup 6 is installed, also builds installer\SoftglowBreak-Setup-*.exe
+rem  3) if Inno Setup 7 (or 6) is installed, also builds installer\SoftglowBreak-Setup-*.exe
 rem ===========================================================================
 setlocal
 cd /d "%~dp0"
@@ -56,8 +56,11 @@ echo [*] Removing unused Qt files...
 echo [+] App folder: dist\SoftglowBreak\SoftglowBreak.exe
 
 set "ISCC="
-if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
-if exist "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" set "ISCC=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
+if exist "%ProgramFiles%\Inno Setup 7\ISCC.exe" set "ISCC=%ProgramFiles%\Inno Setup 7\ISCC.exe"
+if not defined ISCC if exist "%ProgramFiles(x86)%\Inno Setup 7\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 7\ISCC.exe"
+if not defined ISCC if exist "%LOCALAPPDATA%\Programs\Inno Setup 7\ISCC.exe" set "ISCC=%LOCALAPPDATA%\Programs\Inno Setup 7\ISCC.exe"
+if not defined ISCC if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
+if not defined ISCC if exist "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" set "ISCC=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
 if not defined ISCC goto no_inno
 
 echo [*] Building installer...
@@ -72,7 +75,7 @@ echo [+] Checksums: installer\sha256sums.txt (upload it to the release together 
 goto done
 
 :no_inno
-echo [i] Inno Setup 6 not found - installer skipped.
+echo [i] Inno Setup 7/6 not found - installer skipped.
 echo     Either install it from jrsoftware.org and re-run, or zip dist\SoftglowBreak\ and share that.
 echo     (For extra sounds in a zip, copy the "sounds" folder next to SoftglowBreak.exe.)
 

@@ -4,4 +4,4 @@ NOTE: this package __init__ must stay free of Qt imports: `win32` is imported be
 QApplication exists, and `config`, `keys`, `i18n` and `paths` stay Qt-free as well.
 """
 
-__version__ = "0.9.1"
+__version__ = "0.9.2"
