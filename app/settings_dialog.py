@@ -27,7 +27,7 @@ from PyQt6.QtWidgets import (
 from . import __version__
 from .audio import MAX_VOLUME, sound_choices
 from .config import (
-    AMBIENT_STYLES, CALM_SOUND_IDS, DEFAULT_COLORS, EFFECT_GROUPS, EFFECT_OPTIONS_SCHEMA,
+    CALM_SOUND_IDS, DEFAULT_COLORS, EFFECT_GROUPS, EFFECT_OPTIONS_SCHEMA,
     HUD_CORNERS, MAX_EDGE_DEPTH, ROTATION_PERIODS, WARNING_PRESETS, Config, all_colors,
     join_csv, parse_csv, validate_effect_options,
 )
@@ -39,6 +39,7 @@ from .keys import (
 )
 from .paths import LOG_PATH, USER_SOUNDS_DIR
 from .theme import ACCENT, ACCENT_HOVER, settings_qss
+from .updater import REPO
 
 WORK_PRESETS = (20, 25, 30, 45, 50, 60, 75, 90, 120)
 BREAK_PRESETS = (1, 2, 3, 5, 10, 15, 20)
@@ -415,8 +416,9 @@ class EffectOptionsDialog(QDialog):
                 w.setValue(float(val))
             elif spec["type"] == "choice":
                 w = QComboBox()
+                prefix = spec.get("prefix", "eopt.dir")
                 for ch in spec["choices"]:
-                    w.addItem(tr(f"eopt.dir.{ch}"), ch)
+                    w.addItem(tr(f"{prefix}.{ch}"), ch)
                 idx = w.findData(val)
                 w.setCurrentIndex(max(0, idx))
             elif spec["type"] == "bool":
@@ -858,11 +860,9 @@ class SettingsDialog(QDialog):
         # Warm Dim
         self.dim_color = ColorButton(cfg.dim_color, tr("vis.dim_dlg"))
         self.dim_opacity = PercentSlider(5, 80)
-        self.dim_style = _combo([(tr(f"style.{x}"), x) for x in AMBIENT_STYLES])
         dim_card = _Card(tr("mode.warm_dim"))
         dim_card.row(tr("vis.dim_color"), self.dim_color)
         dim_card.row(tr("vis.dim_opacity"), self.dim_opacity)
-        dim_card.row(tr("vis.style"), self.dim_style)
         self._dim_card = dim_card
 
         # Accent color (glow, panel, bar, warning): one color or a rotation.
@@ -1022,6 +1022,12 @@ class SettingsDialog(QDialog):
         general.row(tr("sys.language"), self.language)
         general.row(None, _switch_row(tr("sys.autostart"), self.autostart))
         general.row(tr("sys.version"), QLabel(__version__, objectName="hint"))
+        repo_url = f"https://github.com/{REPO}"
+        github_link = QLabel(f'<a href="{repo_url}" style="color: {ACCENT}; text-decoration: none;">github.com/{REPO}</a>')
+        github_link.setOpenExternalLinks(True)
+        github_link.setCursor(Qt.CursorShape.PointingHandCursor)
+        github_link.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        general.row(tr("sys.github"), github_link)
 
         self.hk_skip = HotkeyEdit(on_recording)
         self.hk_pause = HotkeyEdit(on_recording)
@@ -1505,7 +1511,6 @@ class SettingsDialog(QDialog):
             top_bar_height=self.bar_height.value(),
             dim_color=self.dim_color.color_name(),
             dim_opacity=self.dim_opacity.fraction(),
-            dim_style=self.dim_style.currentData(),
             fade_ms=self.fade.value(),
             show_top_bar=self.show_bar.isChecked(),
             show_countdown=self.show_counter.isChecked(),
@@ -1665,7 +1670,6 @@ class SettingsDialog(QDialog):
             self.dim_color.set_color(c.dim_color)
             self.dim_opacity.set_fraction(c.dim_opacity)
             self.fade.setValue(c.fade_ms)
-            self._set_combo(self.dim_style, c.dim_style)
             self.blink_count.setValue(c.blink_count)
             self.show_bar.setChecked(c.show_top_bar)
             self.show_counter.setChecked(c.show_countdown)
@@ -1828,7 +1832,6 @@ class SettingsDialog(QDialog):
             dim_color=self.dim_color.color_name(),
             dim_opacity=self.dim_opacity.fraction(),
             fade_ms=self.fade.value(),
-            dim_style=self.dim_style.currentData(),
             blink_count=self.blink_count.value(),
             show_top_bar=self.show_bar.isChecked(),
             show_countdown=self.show_counter.isChecked(),

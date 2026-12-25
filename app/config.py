@@ -69,24 +69,32 @@ _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
 _SPEED_OPT = {"key": "speed", "type": "float", "default": 1.0, "min": 0.5, "max": 2.0, "step": 0.1, "label": "eopt.speed"}
-_DIR_CW_OPT = {"key": "direction", "type": "choice", "default": "cw", "choices": ("cw", "ccw"), "label": "eopt.direction"}
-_DIR_VERT_OPT = {"key": "direction", "type": "choice", "default": "down", "choices": ("down", "up"), "label": "eopt.direction"}
+_DIR_CW_OPT = {"key": "direction", "type": "choice", "default": "random", "choices": ("random", "cw", "ccw"), "label": "eopt.direction"}
+_DIR_VERT_OPT = {"key": "direction", "type": "choice", "default": "random", "choices": ("random", "down", "up"), "label": "eopt.direction"}
+_START_CORNER_OPT = {
+    "key": "start_corner",
+    "type": "choice",
+    "default": "random",
+    "choices": ("random", "top_left", "top_right", "bottom_right", "bottom_left"),
+    "label": "eopt.start_corner",
+    "prefix": "eopt.corner",
+}
 _USE_ACCENT_OPT = {"key": "use_accent", "type": "bool", "default": False, "label": "eopt.use_accent"}
 _EYE_DWELL_OPT = {"key": "dwell_s", "type": "float", "default": 1.4, "min": 0.5, "max": 4.0, "step": 0.1, "label": "eopt.dwell_s"}
 
 # Declarative per-effect customization schema (single source of truth for validation,
 # rendering and the compact EffectOptionsDialog popup).
 EFFECT_OPTIONS_SCHEMA: dict[str, tuple[dict[str, Any], ...]] = {
-    "perimeter": (_DIR_CW_OPT,),
-    "enso": (_DIR_CW_OPT,),
-    "runner": (_SPEED_OPT, _DIR_CW_OPT),
+    "perimeter": (_DIR_CW_OPT, _START_CORNER_OPT),
+    "enso": (_DIR_CW_OPT, _START_CORNER_OPT),
+    "runner": (_SPEED_OPT, _DIR_CW_OPT, _START_CORNER_OPT),
     "twins": (_SPEED_OPT,),
     "candle": (_SPEED_OPT,),
     "spinner": (_SPEED_OPT, _DIR_CW_OPT),
     "wave": (_SPEED_OPT, _DIR_VERT_OPT),
     "pendulum": (_SPEED_OPT,),
     "corners": (_SPEED_OPT,),
-    "eye_path": (_SPEED_OPT, _DIR_CW_OPT, _EYE_DWELL_OPT),
+    "eye_path": (_SPEED_OPT, _DIR_CW_OPT, _START_CORNER_OPT, _EYE_DWELL_OPT),
     "breathing": (_SPEED_OPT,),
     "tide": (_SPEED_OPT,),
     "heartbeat": (_SPEED_OPT,),
@@ -235,9 +243,6 @@ class Config:
     dim_color: str = "#1A0F00"
     dim_opacity: float = 0.30
     fade_ms: int = 1200
-    # steady / blink_stay / once: how Warm Dim is shown (blinking a full-screen dim
-    # would be too intrusive, so "once" is the default).
-    dim_style: str = "once"
     blink_count: int = 3
 
     # Break panel (time left + "+N min" / "Skip" buttons) and progress bar
@@ -359,7 +364,6 @@ class Config:
             dim_color=self.dim_color if _HEX_COLOR.match(self.dim_color) else d.dim_color,
             dim_opacity=_clamp(self.dim_opacity, 0.05, 0.8),
             fade_ms=int(_clamp(self.fade_ms, 200, 5000)),
-            dim_style=self.dim_style if self.dim_style in AMBIENT_STYLES else d.dim_style,
             rotation_period=self.rotation_period if self.rotation_period in ROTATION_PERIODS else d.rotation_period,
             blink_count=int(_clamp(self.blink_count, 2, 5)),
             sound_volume=int(_clamp(self.sound_volume, 0, 100)),

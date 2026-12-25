@@ -387,11 +387,11 @@ class EffectController(QObject):
         return self._active_color or base_color(self._config())
 
     def _effective_style(self) -> Optional[str]:
-        """Edge Glow animation, or Warm Dim's own style; None = not chosen."""
+        """Edge Glow animation, or steady breathing for Warm Dim; None = not chosen."""
         if self._active_effect in EDGE_STYLES:
             return self._active_effect
         if self._active_effect == "warm_dim":
-            return self._config().dim_style
+            return "steady"
         return None
 
     def _effective_corner(self) -> str:

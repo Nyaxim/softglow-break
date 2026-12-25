@@ -38,7 +38,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QWidget
 
 from . import win32
-from .config import Config, base_color, base_corner, effect_option
+from .config import HUD_CORNERS, Config, base_color, base_corner, effect_option
 from .i18n import format_elapsed_short, tr
 from .glow import GlowCache, gradient_stops, render_strip
 from .icons import draw_skip
@@ -50,6 +50,9 @@ EDGE_BREATH_S = 6.0
 # every repaint (UpdateLayeredWindow), so edge animations run at 24 FPS and a
 # static layer needs no repaint at all. Fades always run at ~60 FPS.
 EDGE_FPS = 24
+WARM_DIM_FPS = 12
+WARM_DIM_BREATH_PERIOD_S = 6.0
+WARM_DIM_BREATH_AMP = 0.03     # subtle ±3% opacity swing every few seconds
 BAR_STATIC_FPS = 4
 COUNTDOWN_MARGIN = 16          # logical px from the screen/work-area edge
 COUNTDOWN_NUMBER_PX = 22
@@ -164,6 +167,23 @@ def _blend_qcolor(c1: QColor, c2: QColor, k: float) -> QColor:
     )
 
 
+def _timer_intro(t_since: float, target: float = 0.20, duration_s: float = 2.2) -> float:
+    """Smooth 0 -> target ramp over the first `duration_s` seconds of a break,
+    independent of break duration."""
+    return target * _smoothstep(max(0.0, t_since) / duration_s)
+
+
+def _timer_sway(prog: float, t: float, amp: float = 0.035, period_s: float = 3.8,
+                t_since: Optional[float] = None) -> float:
+    """Noticeable back-and-forth offset for countdown-driven effects so slow timers
+    stay visibly alive. Fades smoothly in after the break starts and to 0 at prog=1."""
+    p = max(0.0, min(1.0, prog))
+    start_t = t if t_since is None else t_since
+    start_env = _smoothstep(max(0.0, start_t) / 1.8)
+    end_env = _smoothstep((1.0 - p) / 0.06)
+    return amp * start_env * end_env * math.sin(2.0 * math.pi * t / period_s)
+
+
 def ambient_envelope(style: str, t: float, fade_s: float, blink_count: int) -> tuple[float, str]:
     """Ambient visibility 0..1 at `t` seconds after the break started, and the phase:
     ANIM (still animating), HOLD (settled, fully visible) or DONE (gone for good)."""
@@ -241,14 +261,16 @@ def strip_geometry(part: str, x: int, y: int, w: int, h: int, t: int) -> tuple[i
 ART_STYLES = ("frost", "roots")
 FINALE_S = 1.8                 # "well done" ending after a break that ran to its end
 ART_GROW_SHARE = 0.75          # growth finishes at 75% of the break (then it holds)
+ART_START_SHARE = 0.20         # animates to 20% over the first ~2.2s of a break
 _ART_CACHE: dict = {}
 _ART_CACHE_MAX = 8
 
 
-def art_growth(prog: float) -> float:
+def art_growth(prog: float, t_since: float = 10.0) -> float:
     """Share of the structure that is visible at break progress `prog`."""
+    intro = _timer_intro(t_since, ART_START_SHARE, 2.2)
     x = max(0.0, min(1.0, prog / ART_GROW_SHARE))
-    return x ** 0.9   # nearly linear: the structure visibly keeps growing
+    return min(1.0, intro + (1.0 - ART_START_SHARE) * (x ** 0.9))
 
 
 def _perimeter_point(u: float, sw: float, sh: float) -> tuple[float, float, float, float]:
@@ -561,9 +583,11 @@ def _flame_path(bx: float, by: float, dx: float, dy: float, w: float, h: float,
     return path, QPointF(tx, ty)
 
 
-def fire_height(prog: float) -> float:
-    """Flame height over the break: lights up quickly, then slowly burns down."""
-    return _smoothstep(prog / 0.1) * (1.0 - 0.4 * _smoothstep((prog - 0.1) / 0.9))
+def fire_height(prog: float, t_since: float = 0.0) -> float:
+    """Flame height over the break: lights up over the first ~2.5s (independent
+    of break duration), then slowly burns down."""
+    ignite = 0.35 + 0.65 * _smoothstep(max(0.0, t_since) / 2.5)
+    return ignite * (1.0 - 0.4 * _smoothstep(prog))
 
 
 # --------------------------------------------------------------------------- #
@@ -757,7 +781,7 @@ class AmbientWindow(_OverlayBase):
         super().__init__(manager, screen)
         self._mode = mode
         self._part = part
-        self._base_fps = EDGE_FPS if mode == "edge_glow" else 0
+        self._base_fps = EDGE_FPS if mode == "edge_glow" else WARM_DIM_FPS
         self._glow = GlowCache(glow_qimage)
         # Frost / roots: segments of this strip, and the image they are drawn into.
         self._art_key: object = None
@@ -805,7 +829,9 @@ class AmbientWindow(_OverlayBase):
             else:
                 # Pure alpha composition in DWM: no gamma ramps / color profiles
                 # touched, so HDR and Night Light keep working.
-                p.fillRect(self.rect(), _with_alpha(QColor(cfg.dim_color), cfg.dim_opacity * intensity))
+                breath = WARM_DIM_BREATH_AMP * math.sin(2.0 * math.pi * m.t / WARM_DIM_BREATH_PERIOD_S)
+                alpha = max(0.0, min(1.0, cfg.dim_opacity + breath)) * intensity
+                p.fillRect(self.rect(), _with_alpha(QColor(cfg.dim_color), alpha))
                 fk = m.finale_k()
                 if fk is not None:
                     # "Sunrise": a warm light rises from the bottom while the dim lifts.
@@ -823,11 +849,18 @@ class AmbientWindow(_OverlayBase):
         prog = m.progress()
         fk = m.finale_k()
         speed = float(effect_option(cfg, style, "speed", 1.0))
-        direction = str(effect_option(cfg, style, "direction", "cw"))
+        raw_dir = str(effect_option(cfg, style, "direction", "random"))
+        if raw_dir == "random":
+            direction = ("up" if m.rand_dir_flip else "down") if style == "wave" else ("ccw" if m.rand_dir_flip else "cw")
+        else:
+            direction = raw_dir
+        raw_start = str(effect_option(cfg, style, "start_corner", "random"))
+        start_corner = m.start_corner if raw_start == "random" else raw_start
         dwell_s = float(effect_option(cfg, "eye_path", "dwell_s", EYE_DWELL_S)) if style == "eye_path" else EYE_DWELL_S
         # Finale: each effect ends in its own way. Moving effects speed up in their
         # own direction (time warp) and merge into a fully lit frame.
         t_anim = m.t * speed + (FINALE_TIME_WARP.get(style, 0.0) * fk * fk if fk is not None else 0.0)
+        t_since = m.ambient_elapsed()
 
         opacity_factor = self._edge_opacity_factor(style, t_anim, prog, fk)
         level = max(0.0, min(1.0, intensity * opacity_factor))
@@ -882,7 +915,8 @@ class AmbientWindow(_OverlayBase):
         # four edge windows share the exact same continuous field (zero corner seams).
         if style in MASK_EDGE_STYLES:
             mask = self._build_spatial_mask(style, t_anim, prog, ox, oy, sw, sh, m.corner(), fk,
-                                            direction=direction, dwell_s=dwell_s)
+                                            direction=direction, dwell_s=dwell_s, t_since=t_since,
+                                            start_corner=start_corner)
             if mask is not None:
                 p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
                 p.fillRect(self.rect(), mask)
@@ -952,14 +986,14 @@ class AmbientWindow(_OverlayBase):
             use_accent = bool(effect_option(cfg, "fire", "use_accent", False))
             self._apply_fire_tint(p, oy, sh, accent if use_accent else None)
             self._paint_fire(p, level, prog, t_anim, ox, oy, sw, sh, strip_t / dpr, fk,
-                             cfg.overlay_opacity, accent if use_accent else None)
+                             cfg.overlay_opacity, accent if use_accent else None, t_since=t_since)
         elif style == "candle":
             self._paint_candle(p, level, prog, t_anim, ox, oy, sw, sh, strip_t / dpr, fk,
-                               cfg.overlay_opacity)
+                               cfg.overlay_opacity, t_since=t_since)
         elif style in ART_STYLES:
             strip_l = strip_t / dpr
             self._paint_art(p, style, accent, cfg.overlay_opacity, level, prog,
-                            ox, oy, sw, sh, strip_l, dpr, m.art_seed, fk)
+                            ox, oy, sw, sh, strip_l, dpr, m.art_seed, fk, t_since)
         elif style == "vignette" and fk is not None:
             # Finale: matching dark-neutral exhale — soft charcoal/mist lift instead of
             # an unrelated accent color.
@@ -973,13 +1007,14 @@ class AmbientWindow(_OverlayBase):
     def _paint_candle(
         self, p: QPainter, level: float, prog: float, t: float, ox: float, oy: float,
         sw: float, sh: float, strip_l: float, fk: Optional[float], base_opacity: float = 0.35,
+        t_since: Optional[float] = None,
     ) -> None:
         """Soft blurred vertical candle pillars burning down both side edges.
         Finale: flame snuffs out at its exact last height and releases warm smoke."""
         if strip_l <= 8.0 or sw <= 0.0 or sh <= 0.0 or level <= 0.001:
             return
-        # Always keep the exact current/last burn height — never jump back during finale.
-        burn = max(0.0, min(1.0, prog))
+        # Always keep the exact current/last burn height — gently breathing during a break.
+        burn = max(0.0, min(1.0, prog + (_timer_sway(prog, t, amp=0.025, t_since=t_since) if fk is None else 0.0)))
         wax_y = sh * (0.14 + 0.72 * burn)
         wax_grad = QLinearGradient(0.0, -oy, 0.0, sh - oy)
         wax_grad.setColorAt(0.0, QColor("#FFAA3B"))
@@ -989,8 +1024,8 @@ class AmbientWindow(_OverlayBase):
         mask = QLinearGradient(0.0, -oy, 0.0, sh - oy)
         top_f = max(0.0, min(0.94, (wax_y - sh * 0.10) / sh))
         mid_f = max(top_f + 0.02, min(0.99, (wax_y + sh * 0.04) / sh))
-        mask.setColorAt(0.0, QColor(0, 0, 0, 12))
-        mask.setColorAt(top_f, QColor(0, 0, 0, 22))
+        mask.setColorAt(0.0, QColor(0, 0, 0, 42))
+        mask.setColorAt(top_f, QColor(0, 0, 0, 55))
         mask.setColorAt(mid_f, QColor(0, 0, 0, 185))
         mask.setColorAt(1.0, QColor(0, 0, 0, 215))
         p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
@@ -1136,7 +1171,8 @@ class AmbientWindow(_OverlayBase):
 
     def _paint_fire(self, p: QPainter, level: float, prog: float, t: float, ox: float, oy: float,
                     sw: float, sh: float, strip_l: float, fk: Optional[float],
-                    base_opacity: float = 0.25, accent: Optional[str] = None) -> None:
+                    base_opacity: float = 0.25, accent: Optional[str] = None,
+                    t_since: Optional[float] = None) -> None:
         """Flames along the bottom edge that climb the sides, plus rising embers.
         Additive blending, so overlapping tongues glow hotter in the middle."""
         if strip_l <= 8.0 or sw <= 0.0 or sh <= 0.0 or level <= 0.001:
@@ -1150,7 +1186,7 @@ class AmbientWindow(_OverlayBase):
             flare = (1.0 + 1.35 * math.sin(math.pi * min(1.0, fk / 0.50))) * (1.0 - 0.85 * _smoothstep((fk - 0.40) / 0.45))
             ember_speed = 2.4
             max_h_mul = 2.0
-        hmul = fire_height(prog) * flare
+        hmul = fire_height(prog, t if t_since is None else t_since) * flare
         if accent:
             ac = QColor(accent)
             hot = _blend_qcolor(ac, QColor("#FFFFFF"), 0.55)
@@ -1267,16 +1303,16 @@ class AmbientWindow(_OverlayBase):
             c = t % 5.0
             p1 = math.exp(-((c - 0.45) / 0.16) ** 2)
             p2 = 0.85 * math.exp(-((c - 0.95) / 0.18) ** 2)
-            return 0.12 + 0.88 * max(p1, p2)
+            return 0.24 + 0.76 * max(p1, p2)
         if style == "warmup":
-            breath = 0.78 + 0.22 * math.sin(2.0 * math.pi * t / EDGE_BREATH_S)
-            return min(1.0, (0.55 + 0.50 * prog) * breath)
+            breath = 0.80 + 0.20 * math.sin(2.0 * math.pi * t / EDGE_BREATH_S)
+            return min(1.0, (0.68 + 0.37 * prog) * breath)
         if style == "breathing":
             # Box breathing: inhale (glow rises), hold, exhale (glow falls), hold.
             phase, k = divmod(t % (4.0 * BREATH_PHASE_S), BREATH_PHASE_S)
             k /= BREATH_PHASE_S
             v = (_smoothstep(k), 1.0, 1.0 - _smoothstep(k), 0.0)[int(phase)]
-            return 0.10 + 0.90 * v
+            return 0.22 + 0.78 * v
         if style in MASK_EDGE_STYLES or style in ART_STYLES or style in (
                 "speed_lines", "sparkles", "fireflies", "lanterns", "mist", "prism", "candle", "vignette"):
             return 1.0
@@ -1289,26 +1325,39 @@ class AmbientWindow(_OverlayBase):
         return math.degrees(math.atan2(sh / 2.0, -sw / 2.0))
 
     @staticmethod
+    def _corner_angle_deg(corner: str, sw: float, sh: float) -> float:
+        """Qt QConicalGradient angle (0=right, CCW) pointing to the given corner."""
+        tr = math.degrees(math.atan2(sh / 2.0, sw / 2.0))
+        tl = math.degrees(math.atan2(sh / 2.0, -sw / 2.0))
+        return {
+            "top_left": tl,
+            "top_right": tr,
+            "bottom_right": -tr,
+            "bottom_left": -tl,
+        }.get(corner, tl)
+
+    @staticmethod
     def _build_spatial_mask(
         style: str, t: float, prog: float, ox: float, oy: float, sw: float, sh: float,
         corner: str = "bottom_right", fk: Optional[float] = None,
         direction: str = "cw", dwell_s: float = EYE_DWELL_S,
+        t_since: Optional[float] = None, start_corner: str = "top_left",
     ) -> Optional[QBrush]:
         """The effect's alpha mask; during the finale each style ends in its own way
         and then merges into a fully lit frame (which the finale level fades out)."""
         base = AmbientWindow._base_spatial_mask
         if fk is None:
-            return base(style, t, prog, ox, oy, sw, sh, corner, direction, dwell_s)
+            return base(style, t, prog, ox, oy, sw, sh, corner, direction, dwell_s, False, t_since, start_corner)
         lift = _smoothstep((fk - 0.25) / 0.35)
         if style == "perimeter":
             # The spent border refills clockwise from the top-left, then glows whole.
-            brush = base(style, t, 1.0 - _smoothstep(fk / 0.5), ox, oy, sw, sh, corner, direction, dwell_s)
+            brush = base(style, t, 1.0 - _smoothstep(fk / 0.5), ox, oy, sw, sh, corner, direction, dwell_s, True, t_since, start_corner)
             return brush
         if style == "enso":
             # The open Zen brush gap closes into a complete serene circle, then dissolves.
             rem = _smoothstep(fk / 0.55)
             return AmbientWindow._lift_mask(
-                base(style, t, 0.90 + 0.10 * rem, ox, oy, sw, sh, corner, direction, dwell_s), rem * 0.6)
+                base(style, t, 0.90 + 0.10 * rem, ox, oy, sw, sh, corner, direction, dwell_s, True, t_since, start_corner), rem * 0.6)
         if style == "hourglass":
             # Full glass; one bright shine rises from the bottom to the top.
             y = sh * (1.0 - min(1.0, fk / 0.55))
@@ -1410,9 +1459,12 @@ class AmbientWindow(_OverlayBase):
     def _base_spatial_mask(
         style: str, t: float, prog: float, ox: float, oy: float, sw: float, sh: float,
         corner: str = "bottom_right", direction: str = "cw", dwell_s: float = EYE_DWELL_S,
+        is_finale: bool = False, t_since: Optional[float] = None,
+        start_corner: str = "top_left",
     ) -> Optional[QBrush]:
+        elapsed = t if t_since is None else t_since
         if style == "wave":
-            ph = (t % 4.5) / 3.0
+            ph = (t % 3.6) / 3.0
             span = (1.2 - ph * 1.4) if direction == "up" else (ph * 1.4 - 0.2)
             yc = span * sh
             sigma = max(1.0, sh * 0.22)
@@ -1423,14 +1475,16 @@ class AmbientWindow(_OverlayBase):
             for i in range(steps + 1):
                 f = i / steps
                 sy = f * sh
-                a = 0.08 + 0.92 * wave_env * math.exp(-((sy - yc) / sigma) ** 2)
+                a = 0.18 + 0.82 * wave_env * math.exp(-((sy - yc) / sigma) ** 2)
                 grad.setColorAt(f, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
             return QBrush(grad)
 
         if style == "hourglass":
             # The lit part rises from the bottom edge as the break runs, with a
             # slightly brighter "surface" line where the fill currently ends.
-            surface = sh * (1.0 - prog)
+            intro = 0.0 if is_finale else _timer_intro(elapsed, 0.20, 2.2)
+            prog_dyn = max(0.02, min(1.0, intro + prog * 0.80 + _timer_sway(prog, t, amp=0.035, t_since=elapsed)))
+            surface = sh * (1.0 - prog_dyn)
             soft = max(1.0, sh * 0.06)
             grad = QLinearGradient(0.0, -oy, 0.0, sh - oy)
             steps = 32
@@ -1438,14 +1492,15 @@ class AmbientWindow(_OverlayBase):
                 f = i / steps
                 sy = f * sh
                 filled = _smoothstep((sy - (surface - soft)) / (2.0 * soft))
-                rim = 0.35 * math.exp(-((sy - surface) / soft) ** 2) if 0.0 < prog < 1.0 else 0.0
-                a = 0.10 + 0.90 * filled + rim
+                rim = 0.35 * math.exp(-((sy - surface) / soft) ** 2) if prog < 1.0 else 0.0
+                a = 0.18 + 0.82 * filled + rim
                 grad.setColorAt(f, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
             return QBrush(grad)
 
         if style == "sunset":
             # Bright "horizon" at the bottom; the sky above fades out as the break runs.
-            top = 0.05 + 0.40 * (1.0 - prog)
+            prog_dyn = max(0.0, min(1.0, prog + _timer_sway(prog, t, amp=0.040, period_s=4.2, t_since=elapsed)))
+            top = 0.05 + 0.40 * (1.0 - prog_dyn)
             grad = QLinearGradient(0.0, -oy, 0.0, sh - oy)
             steps = 16
             for i in range(steps + 1):
@@ -1497,53 +1552,56 @@ class AmbientWindow(_OverlayBase):
 
         cx, cy = sw / 2.0 - ox, sh / 2.0 - oy
         tl_deg = AmbientWindow._tl_angle_deg(sw, sh)
+        start_deg = AmbientWindow._corner_angle_deg(start_corner, sw, sh)
 
         if style == "enso":
-            # Organic Zen brush circle: anchored cleanly at the top-left corner with a
-            # subtle rounded start (origin_soft) and a soft feathered moving tip (head_soft).
-            sweep = max(0.02, min(1.0, prog * 0.92))
+            # Organic Zen brush circle: anchored cleanly at the starting corner with a
+            # smooth rounded start (origin_soft) and a soft feathered moving tip (head_soft).
+            intro = 0.0 if is_finale else _timer_intro(elapsed, 0.20, 2.2)
+            sweep_base = prog * 0.92 if is_finale else (intro + prog * 0.72)
+            sweep = max(0.02, min(0.95, sweep_base + _timer_sway(prog, t, amp=0.034, t_since=elapsed)))
             if sweep >= 0.995:
                 return None
-            grad = QConicalGradient(cx, cy, tl_deg)
-            origin_soft = 0.018
+            grad = QConicalGradient(cx, cy, start_deg)
+            origin_soft = 0.048
             head_soft = 0.055
-            steps = 96
+            steps = 160
             for i in range(steps + 1):
                 pos = i / steps
                 painted = pos if direction == "ccw" else (1.0 - pos)
                 if painted <= sweep:
                     head = _smoothstep((sweep - painted) / head_soft) if sweep < 0.98 else 1.0
                     tail = _smoothstep(painted / origin_soft) if sweep < 0.98 else 1.0
-                    a = 0.05 + 0.95 * min(head, tail)
+                    a = 0.15 + 0.85 * min(head, tail)
                 else:
-                    a = 0.05
+                    a = 0.15
                 grad.setColorAt(pos, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
             return QBrush(grad)
 
         if style == "perimeter":
-            rem = max(0.0, min(1.0, 1.0 - prog))
+            # Decreasing effect: smaller opening intro (10%) animated smoothly over ~2s.
+            intro = 0.0 if is_finale else _timer_intro(elapsed, 0.10, 2.0)
+            cut_base = prog if is_finale else (intro + prog * 0.90)
+            cut = max(0.0, min(1.0, cut_base + _timer_sway(prog, t, amp=0.038, t_since=elapsed)))
+            rem = 1.0 - cut
             if rem >= 0.999:
                 return None
             if rem <= 0.001:
                 return QBrush(QColor(0, 0, 0, 0))
-            grad = QConicalGradient(cx, cy, tl_deg)
+            grad = QConicalGradient(cx, cy, start_deg)
             # Clockwise from TL = decreasing Qt angle = pos going 1.0 -> 0.0.
-            # Tight rounded feather right at the top-left corner (origin_soft) plus a
-            # smooth receding front (head_soft) so it clearly starts in the corner.
-            origin_soft = 0.016
-            head_soft = 0.045
-            cut = 1.0 - rem
-            steps = 96
+            # Smooth rounded feather at both the fixed top-left origin (origin_soft)
+            # and the receding front (head_soft), sampled densely to avoid sharp cuts.
+            origin_soft = 0.050
+            head_soft = 0.050
+            origin_fade = _smoothstep(cut / head_soft)
+            steps = 160
             for i in range(steps + 1):
                 pos = i / steps
                 p_dir = (1.0 - pos) if direction == "ccw" else pos
-                if p_dir <= cut - head_soft:
-                    a = 0.0
-                elif p_dir < cut:
-                    a = _smoothstep((p_dir - (cut - head_soft)) / head_soft)
-                else:
-                    tail = _smoothstep((1.0 - p_dir) / origin_soft) if cut > 0.01 else 1.0
-                    a = tail if cut > 0.01 else 1.0
+                head = _smoothstep((p_dir - (cut - head_soft)) / head_soft)
+                tail = 1.0 - origin_fade * (1.0 - _smoothstep((1.0 - p_dir) / origin_soft))
+                a = min(head, tail)
                 grad.setColorAt(pos, QColor(0, 0, 0, int(255 * max(0.0, min(1.0, a)))))
             return QBrush(grad)
 
@@ -1566,7 +1624,7 @@ class AmbientWindow(_OverlayBase):
 
         if style == "runner":
             t_dir = -t if direction == "ccw" else t
-            head_deg = (tl_deg - (t_dir / 6.0) * 360.0) % 360.0
+            head_deg = (start_deg - (t_dir / 6.0) * 360.0) % 360.0
             grad = QConicalGradient(cx, cy, head_deg)
             tail = 0.30
             lead = 0.04
@@ -1615,11 +1673,22 @@ class AmbientWindow(_OverlayBase):
         if style == "eye_path":
             # One small light that travels between corners and rests in each corner,
             # so the eyes have something to follow (a simple eye-movement exercise).
-            tr_deg = math.degrees(math.atan2(sh / 2.0, sw / 2.0))
-            if direction == "ccw":
-                stops_deg = (tl_deg, -tl_deg, -tr_deg, tr_deg, tl_deg + 360.0)
-            else:
-                stops_deg = (tl_deg, tr_deg, -tr_deg, -tl_deg, tl_deg - 360.0)
+            order = ("top_left", "bottom_left", "bottom_right", "top_right") if direction == "ccw" else (
+                "top_left", "top_right", "bottom_right", "bottom_left")
+            idx0 = order.index(start_corner) if start_corner in order else 0
+            rot = order[idx0:] + order[:idx0] + (order[idx0],)
+            stops_list = [AmbientWindow._corner_angle_deg(rot[0], sw, sh)]
+            for cname in rot[1:]:
+                ang = AmbientWindow._corner_angle_deg(cname, sw, sh)
+                prev = stops_list[-1]
+                if direction == "ccw":
+                    while ang <= prev:
+                        ang += 360.0
+                else:
+                    while ang >= prev:
+                        ang -= 360.0
+                stops_list.append(ang)
+            stops_deg = tuple(stops_list)
             seg = EYE_MOVE_S + max(0.5, dwell_s)
             idx, k = divmod(t % (4.0 * seg), seg)
             idx = int(idx)
@@ -1627,7 +1696,7 @@ class AmbientWindow(_OverlayBase):
             head = (stops_deg[idx] + (stops_deg[idx + 1] - stops_deg[idx]) * move) % 360.0
             grad = QConicalGradient(cx, cy, head)
             width = 0.028
-            floor = 0.03
+            floor = 0.15
             for pos in (0.0, 0.007, 0.014, 0.021, 0.028, 0.038, 0.05, 0.065, 0.09, 0.5):
                 a = floor + (1.0 - floor) * math.exp(-((pos / width) ** 2))
                 c = QColor(0, 0, 0, int(255 * a))
@@ -1639,8 +1708,8 @@ class AmbientWindow(_OverlayBase):
 
         if style == "corners":
             diag = 0.5 + 0.5 * math.sin(2.0 * math.pi * t / 4.0)
-            w_d1 = 0.12 + 0.88 * diag          # TL + BR
-            w_d2 = 0.12 + 0.88 * (1.0 - diag)  # TR + BL
+            w_d1 = 0.22 + 0.78 * diag          # TL + BR
+            w_d2 = 0.22 + 0.78 * (1.0 - diag)  # TR + BL
             tr_deg = math.degrees(math.atan2(sh / 2.0, sw / 2.0))
             peaks = (
                 (tl_deg / 360.0, w_d1),
@@ -1653,7 +1722,7 @@ class AmbientWindow(_OverlayBase):
             steps = 48
             for i in range(steps + 1):
                 pos = i / steps
-                a = 0.0
+                a = 0.14
                 for center, weight in peaks:
                     dist = abs(pos - center)
                     dist = min(dist, 1.0 - dist)
@@ -1754,7 +1823,7 @@ class AmbientWindow(_OverlayBase):
     def _paint_art(
         self, p: QPainter, style: str, accent: str, base_opacity: float, level: float, prog: float,
         ox: float, oy: float, sw: float, sh: float, strip_l: float, dpr: float, seed: int,
-        fk: Optional[float] = None,
+        fk: Optional[float] = None, t: float = 10.0,
     ) -> None:
         """Frost / roots growing in from the edges. Newly born segments are drawn into
         a cached image, so a frame costs only a few line draws plus one blit."""
@@ -1786,7 +1855,7 @@ class AmbientWindow(_OverlayBase):
         core_img = self._art_core_img
         if halo_img is None or core_img is None:
             return
-        upto = bisect.bisect_right(self._art_births, art_growth(prog))
+        upto = bisect.bisect_right(self._art_births, art_growth(prog, t))
         if upto < self._art_drawn:          # progress went back (new preview): start over
             halo_img.fill(0)
             core_img.fill(0)
@@ -3258,6 +3327,8 @@ class OverlayManager(QObject):
         self._ambient_phase = ANIM
         self._ambient_dropped = False   # ambient windows destroyed after once/blink
         self.art_seed = 0               # frost / roots pattern of the current break
+        self.start_corner = "top_left"  # per-break random starting corner
+        self.rand_dir_flip = False      # per-break random direction flip
         self._finale_t0: Optional[float] = None   # "well done" ending is running
         self._finale_from = 1.0
         self._hover_since: Optional[float] = None
@@ -3308,6 +3379,12 @@ class OverlayManager(QObject):
     def remaining(self) -> float:
         return max(0.0, self._remaining())
 
+    def ambient_elapsed(self) -> float:
+        """Seconds elapsed since the current break/preview ambient started."""
+        if self._ambient_t0 <= 0.0:
+            return 0.0
+        return max(0.0, time.monotonic() - self._ambient_t0)
+
     # --- ambient once/blink --------------------------------------------------
     def _ambient_style(self) -> str:
         if self._style_provider is not None:
@@ -3315,11 +3392,8 @@ class OverlayManager(QObject):
             if override is not None:
                 return override
         mode = self._spec[0]
-        cfg = self._config()
-        if mode == "edge_glow":
+        if mode in ("edge_glow", "warm_dim"):
             return "steady"
-        if mode == "warm_dim":
-            return cfg.dim_style
         return "steady"
 
     def ambient_animating(self) -> bool:
@@ -3473,6 +3547,8 @@ class OverlayManager(QObject):
         self._ambient_t0 = time.monotonic()
         self._ambient_level, self._ambient_phase, self._ambient_dropped = 0.0, ANIM, False
         self.art_seed = random.randrange(1 << 30)
+        self.start_corner = random.choice(HUD_CORNERS)
+        self.rand_dir_flip = random.choice((False, True))
         self._hover_since = self._away_since = None
         self._animate = win32.animations_enabled()
         if not self._windows:
