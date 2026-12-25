@@ -32,9 +32,12 @@ https://github.com/user-attachments/assets/ca326e26-5c7e-47e9-a005-2954a40e886c
   own finale — frost shatters and melts, roots blossom, the fire flares up, the
   candle curls smoke, moving lights close the frame — and the timer turns into a
   check mark. Skipped breaks simply fade out.
-- **Smart enough to stay quiet.** Counts real screen time across mouse,
-  keyboard, Xbox controllers, fullscreen video, and calls — and auto-mutes
-  chimes during meetings.
+- **Built for real-life scenarios.** Whether you're **working**, **gaming**,
+  **watching fullscreen video**, in a **meeting**, or just **using your PC day
+  to day**, Softglow Break adapts automatically — counts real screen time
+  (mouse, keyboard, Xbox controllers), keeps your view and controls
+  unobstructed, stays invisible in screen shares, and auto-mutes chimes during
+  calls.
 
 ---
 
@@ -116,8 +119,6 @@ Requires **Windows 10 (2004+) / Windows 11, 64-bit**.
   sound instantly.
 - Need to capture overlays in a screenshot or recording? Temporarily disable
   *Settings → General → Hide overlays from screen sharing and recording*.
-- Troubleshooting? Use *Settings → General → Open logs folder* to jump straight
-  to the log files.
 
 ---
 
@@ -125,8 +126,20 @@ Requires **Windows 10 (2004+) / Windows 11, 64-bit**.
 
 - **Exclusive fullscreen** games bypass the Windows compositor, so overlays
   aren't visible there (use borderless / windowed fullscreen).
-- **Anti-cheat:** capture-exclusion (`WDA_EXCLUDEFROMCAPTURE`) is on by default;
-  turn it off in *Settings → General* if a strict anti-cheat dislikes it.
+- **Anti-cheat:** the app is generally designed to be safe around anti-cheats
+  (no memory reading, injection, or game hooks), though we cannot guarantee
+  compatibility with every anti-cheat. Capture-exclusion
+  (`WDA_EXCLUDEFROMCAPTURE`) is on by default — turn it off in
+  *Settings → General* if a strict anti-cheat dislikes it.
+- **Detection heuristics aren't perfect.** Softglow Break tries to account for
+  work, games, fullscreen video, calls, and everyday use, but exceptions happen.
+  If a specific app, game, or site isn't handled right, please open an issue on
+  [GitHub Issues](https://github.com/Nyaxim/softglow-break/issues) and include:
+  - the **app / game / site name** (and `.exe` name or window title, if known),
+  - **what happened** vs. what you expected (e.g., chimes weren't muted, timer
+    kept/stopped counting, overlay didn't show),
+  - **display mode** (exclusive fullscreen, borderless, windowed, or browser),
+  - your **Windows version**.
 - Some games block global hotkeys while focused; use the hover buttons on the
   control panel instead.
 - Only XInput controllers are detected natively (PlayStation controllers work via
