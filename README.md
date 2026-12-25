@@ -1,54 +1,93 @@
-# Softglow Break
+# ✨ Softglow Break
 
 A quiet, non-intrusive break reminder for Windows that stays out of your way —
 and stays varied so you don't learn to tune it out.
 
 Instead of popping up windows or stealing focus, Softglow Break uses **passive
-visual cues** (soft animated edge glow, warm screen tint, thin progress bar,
+visual cues** (soft animated edge glow, warm screen tint, thin progress bar, and
 a compact break control panel) plus optional start/end chimes. Overlays are
 click-through, never steal focus, and stay hidden from screen sharing and
 recordings by default.
 
-Interface languages: **English** and **Ukrainian**.
+![Windows 10/11](https://img.shields.io/badge/Windows-10%20%282004%2B%29%20%7C%2011%20%2864--bit%29-0078D6?logo=windows&logoColor=white)
+![Languages](https://img.shields.io/badge/Languages-English%20%7C%20%D0%A3%D0%BA%D1%80%D0%B0%D1%97%D0%BD%D1%81%D1%8C%D0%BA%D0%B0-2EC4B6)
+![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)
 
-## Features
+<!-- Drop a recorded demo GIF at docs/demo.gif and uncomment:
+![Softglow Break demo](docs/demo.gif)
+-->
 
-- **One effect or a rotation — your choice.** Effects, accent colors, the control
-  panel corner and the start/end sounds each have their own *Alternate* switch: off
-  = one item from a dropdown, on = every ticked item has the same chance. One shared
-  schedule switches them every **break**, **session**, **day** or **week** without
-  back-to-back repeats.
-- **Break effects:** 24 effects in one grouped, foldable list — calm (steady,
-  blink & stay, once, soft vignette), break timers (perimeter, warm-up, hourglass,
-  sunset), movement along the edges (runner beam, wave, pendulum, corner brackets,
-  loading spinner, eye-exercise light), rhythm (heartbeat, 4-4-4-4 breathing),
-  atmosphere (aurora, sparkles, speed lines, ripples from the panel corner),
-  artistic (frost, fire, roots) and **Warm Dim** (full-screen tint) — or
-  **Audio Only**.
-- **A small reward for a finished break:** when a break runs to its end, every
-  effect plays its own short finale (frost melts, roots blossom, the fire flares
-  up, the sunset turns into sunrise, moving lights speed up and close the frame…)
-  and the time turns into a check mark. Skipped breaks simply fade out.
-- **Smart activity tracking:** counts real screen time from mouse, keyboard,
-  and Xbox (XInput) controllers. Fullscreen video and calls keep the timer
-  counting; leaving the PC (10 min default) resets it.
-- **Calls & working hours:** automatically mutes chimes during meetings (Teams,
-  Zoom, Webex, Slack, browser calls) while keeping Discord/games audible. Optional
-  working-hours schedule and short corner micro-breaks.
-- **Gentle warnings & quick controls:** glowing corner brackets before a break,
-  mouse-shake to postpone (`+N min`), control panel buttons on hover
-  (with a deliberate hold delay over fullscreen games), semantic tray icon, and
+---
+
+## ✨ Why Softglow Break?
+
+- **Zero interruptions.** No modal popups, no stolen focus, click-through
+  overlays that stay invisible in screen shares and recordings.
+- **32 break effects + per-effect tweaking.** Choose one favorite or let them
+  rotate automatically so your eyes keep noticing the cue.
+- **A small reward when you finish.** Complete a break and the effect plays its
+  own finale — frost shatters and melts, roots blossom, the fire flares up, the
+  candle curls smoke, moving lights close the frame — and the timer turns into a
+  check mark. Skipped breaks simply fade out.
+- **Smart enough to stay quiet.** Counts real screen time across mouse,
+  keyboard, Xbox controllers, fullscreen video, and calls — and auto-mutes
+  chimes during meetings.
+
+---
+
+## 🎨 Effects (32 built-in + Audio Only)
+
+All effects live in one grouped, foldable list in *Settings → Effects*. Click
+the **✎** button next to an effect to customize its **speed**, **direction**,
+eye-exercise **dwell time**, or **accent color** (Fire). Customized effects are
+highlighted in amber.
+
+| Group | Effects |
+|---|---|
+| 🌿 **Calm** (4) | Steady · Blink & stay · Once · Soft vignette |
+| ⏳ **Break timers** (6) | Perimeter countdown · Zen circle (enso) · Warm-up escalation · Hourglass · Sunset · Candle |
+| 💫 **Motion** (8) | Orbiting beam · Top-to-bottom wave · Side-to-side pendulum · Diagonal corner brackets · Loading spinner · Soft speed lines · Twin bouncing beams · Eye exercise (follow the light) |
+| 🫁 **Rhythm** (3) | Breathing rhythm 4-4-4-4 · Gentle tide · Double heartbeat |
+| 🌌 **Atmosphere** (6) | Northern lights (aurora) · Prism · Soft sparkles · Fireflies · Floating lanterns (bokeh) · Ripples from the panel corner |
+| 🎨 **Artistic** (4) | Frost · Fire · Roots · Morning mist & rain |
+| 🌙 **Full screen** (1) | Warm Dim |
+
+---
+
+## 🧩 Features at a glance
+
+- **🔁 Flexible rotation.** Effects, accent colors, the control panel corner, and
+  start/end sounds each have their own *Alternate* switch: off = one fixed item,
+  on = every ticked item gets an equal chance. One shared schedule rotates them
+  every **break**, **session**, **day**, or **week** without back-to-back
+  repeats.
+- **🧠 Smart activity tracking.** Tracks mouse, keyboard, and Xbox (XInput)
+  controllers. Fullscreen video and calls keep the timer running; stepping away
+  (10 min default) resets it.
+- **📞 Calls & working hours.** Auto-mutes chimes during meetings (Teams, Zoom,
+  Webex, Slack, browser calls) while keeping Discord and games audible. Optional
+  working-hours schedule and quiet corner micro-breaks.
+- **🎛️ Gentle warnings & quick controls.** Corner brackets warn before a break;
+  shake the mouse to postpone (`+N min`); hover the control panel for quick
+  buttons (with a hold delay over fullscreen games); semantic tray icon; and
   optional global hotkeys (`Ctrl+Shift+Q` to skip by default).
-- **Custom sounds & multi-monitor support:** 5 calm sounds (singing bowl, warm
-  chord, wind chimes, harp, ocean wave) and 5 short chimes, plus your own
-  `.wav` files (auto-normalized loudness, kept across updates). Choose which
-  monitor shows the HUD and whether effects span all screens.
-- **First-run setup & auto-updates:** compact welcome wizard (reopenable via
+- **🔊 Custom sounds.** 5 calm sounds (*singing bowl, warm chord, wind chimes,
+  harp, ocean wave*) and 5 short chimes (*chime, soft bell, marimba, kalimba,
+  glass*), plus your own `.wav` files (auto-normalized loudness, preserved across
+  updates).
+- **🖥️ Multi-monitor support.** Pick which screen shows the HUD (primary, cursor
+  screen, or a specific display) and whether effects span all monitors.
+- **🚀 Easy setup & verified updates.** Compact first-run wizard (reopenable via
   *Factory reset…*), no-admin per-user install, and optional daily GitHub
-  Releases update checks with one-click silent install (only after the
-  installer's SHA-256 matched the checksum published with the release).
+  Releases checks with one-click install — only after the installer's **SHA-256**
+  matches the checksum published with the release.
 
-## Install
+> Defaults for fresh installs: **5 min** break, **35%** glow brightness, **15%**
+> edge depth, **10 min** idle reset.
+
+---
+
+## 📦 Install
 
 Requires **Windows 10 (2004+) / Windows 11, 64-bit**.
 
@@ -64,19 +103,25 @@ Requires **Windows 10 (2004+) / Windows 11, 64-bit**.
 - **Uninstall:** *Settings → Apps → Softglow Break → Uninstall*. Settings in
   `%APPDATA%\SoftglowBreak` are preserved; logs and cache are removed.
 
-## Quick tips
+---
+
+## 💡 Quick tips
 
 - Right-click the tray icon → **Test effect (5 s)** to preview visuals and verify
-  they are hidden in your screen share.
+  they stay hidden in your screen share.
 - Use the **▶** buttons in Settings to preview any effect, animation, warning, or
   sound instantly.
-- To capture overlays in screenshots or recordings, temporarily disable
+- Need to capture overlays in a screenshot or recording? Temporarily disable
   *Settings → General → Hide overlays from screen sharing and recording*.
+- Troubleshooting? Use *Settings → General → Open logs folder* to jump straight
+  to the log files.
 
-## Good to know
+---
 
-- **Exclusive fullscreen** games bypass the Windows compositor, so overlays aren't
-  visible there (use borderless / windowed fullscreen).
+## ⚠️ Good to know
+
+- **Exclusive fullscreen** games bypass the Windows compositor, so overlays
+  aren't visible there (use borderless / windowed fullscreen).
 - **Anti-cheat:** capture-exclusion (`WDA_EXCLUDEFROMCAPTURE`) is on by default;
   turn it off in *Settings → General* if a strict anti-cheat dislikes it.
 - Some games block global hotkeys while focused; use the hover buttons on the
@@ -84,7 +129,9 @@ Requires **Windows 10 (2004+) / Windows 11, 64-bit**.
 - Only XInput controllers are detected natively (PlayStation controllers work via
   Steam Input or DS4Windows).
 
-## Where data is stored
+---
+
+## 🗂️ Where data is stored
 
 | What | Location |
 |---|---|
@@ -94,7 +141,9 @@ Requires **Windows 10 (2004+) / Windows 11, 64-bit**.
 | Program files | `%LOCALAPPDATA%\Programs\Softglow Break\` |
 | Autostart entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SoftglowBreak` |
 
-## Development
+---
+
+## 🛠️ Development
 
 Requires **64-bit Python 3.11+** on Windows 10 (2004+) / 11.
 
@@ -106,7 +155,8 @@ pythonw main.py   # or: python main.py (console logs)
 ```
 
 To build the executable and installer (install
-[Inno Setup 6](https://jrsoftware.org/isinfo.php) first to produce the setup `.exe`):
+[Inno Setup 7](https://jrsoftware.org/isinfo.php) — or Inno Setup 6 — first to
+produce the setup `.exe`):
 
 ```powershell
 build.bat
@@ -120,6 +170,8 @@ The single source of truth for the version is `app/__init__.py`.
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, rotation
 internals, release packaging notes, and detailed limitations.
 
-## License
+---
+
+## 📄 License
 
 Copyright (c) 2026 Nyaxim. Released under the [GNU General Public License v3.0](LICENSE) (GPL-3.0).
